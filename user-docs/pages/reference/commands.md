@@ -22,6 +22,8 @@ command can be abbreviated to a unique beginning, and `?` or `help` works anywhe
 | `show system backups` | the declared backups: their snapshots and how each last ran |
 | `show system snapshots` | the snapshots of your data that this machine still has, each from before a change |
 | `show system proposals` | changes proposed and waiting for a person (the agent's) |
+| `show system agent` | your agent: what answers, its home with what it holds of its limit, and how long it keeps a conversation (see [The agent](../guide/agent.md)) |
+| `show system agent activity [day <day> \| conversation <id>]` | what your agent asked its model (Anthropic's, or the local one on this machine, `torq agent local model`), what it read and the sites it asked for, by day or one conversation in order (see [The agent](../guide/agent.md)) |
 | `show system remote` | where the configuration and ledger are pushed, and how the last push went (see [The remote](../guide/remote.md)) |
 | `show system desktop` | which of COSMIC's settings are saved in your configuration, and which are not yet (see [The desktop](../guide/desktop.md)) |
 | `show system secrets` | the secrets: whose they are, whether each has a value, and what each may be used for (never a value) |
@@ -34,9 +36,7 @@ command can be abbreviated to a unique beginning, and `?` or `help` works anywhe
 | `request system restore <backup> [<snapshot>] <path>` | put a path back from a backup, what is there set aside |
 | `request system software rollback <n>` | load configuration `<n>`'s software into the candidate (a downgrade); offered for install as an update is |
 | `request system revert <change>` | undo one recorded change (`#85` or `85`) |
-| `request system apply <n>` | apply a proposal of the agent's, after showing what it does (says why, if its session read untrusted text; one that could cut you off is applied as a commit confirmed) |
-| `request system agent trust <minutes>` | for up to 60 minutes, the agent's untainted proposals in your own folder apply without asking (asks your password) |
-| `request system agent trust revoke` | end that trust now |
+| `request system apply <n>` | apply a proposal of the agent's, after showing what it does, whose agent proposed it and which of TorqOS's tools that agent used before proposing it (one that could cut you off is applied as a commit confirmed) |
 | `request system snapshot take` | take a snapshot of your data now (asks your password) |
 | `request system snapshot restore <n> <path>` | put a path back as it was before change `n` (asks your password) |
 | `request system snapshot delete <n>` | delete one snapshot; recorded first, and cannot be undone (asks your password) |
@@ -47,14 +47,33 @@ command can be abbreviated to a unique beginning, and `?` or `help` works anywhe
 | `request system desktop save` | save your COSMIC settings into your configuration now |
 | `request system desktop saving automatic` or `manual` | when your desktop is saved: as you change it, or only when you ask |
 | `request system secret set <name>` | give a secret's value (typed, or `file <path>`): kept encrypted, outside the configuration, never in the ledger |
-| `request system secret allow <name> https <host>` or `ssh <host>` or `agent` | let a secret be used for that host (a token in an HTTPS header, or an SSH key), or by the agent, which uses it without reading it |
+| `request system secret allow <name> https <host>` or `ssh <host>`, or `agent user <you>` / `agent <person>` | let a secret be used for that host (a token in an HTTPS header, or an SSH key), or by an agent, which uses it without reading it: your own secret by your own agent (`agent user <you>`), a system secret by the agent of the person named (`agent alice`: alice's agent, `torq-agent-alice`) |
 | `request system secret disallow <name> …` | take a use back |
-| `request system secret approve <name> each-use`, `first-use` or `never` | when a person is asked before the agent uses it (a session that read untrusted text is always asked). The approval step itself is not built yet: until it is, the agent may use only a secret that asks for no approval, from an untainted session |
+| `request system secret approve <name> each-use` | you are asked each time your agent uses it (as it is unless you say otherwise). A use that asks waits two minutes for you, then is refused |
+| `request system secret approve <name> without-asking user <you>` | your agent uses your own secret without asking you, whatever it has read, until you say `each-use` again (asks your password) |
+| `show system secrets waiting` | your agent's uses of secrets that wait for your answer, each with its number |
+| `request system secret approve <n>` | your yes to the waiting use `<n>`, once |
+| `request system secret deny <n> [session]` | your no to it; with `session`, also to every later use of that secret in that session of the agent's |
+| `request system secret allow <name> for <minutes>` | for 1 to 480 minutes, your agent uses that one secret without asking you, whatever it reads meanwhile (asks your password). `user <you>` for a secret of your own |
+| `show system secrets allowed` | what agents may use without asking for now, and until when |
+| `request system secret allow revoke <name> [user <you>]` | end what you allowed for that one secret: the system's, or with `user <you>` your own (no password) |
+| `request system secret allow revoke` or `allow revoke all` | end everything you allowed |
 | `request system secret show <name>` | print its value here (asks your password) |
 | `request system secret delete <name>` | delete its value and its rule |
 | `request system repair` | return a machine changed outside TorqOS to its last commit (asks first) |
 | `clear system commit` | cancel the commit scheduled with `commit at` (asks first; yours, or an administrator's with their password) |
 | <code>help [&lt;command&gt; &#124; &lt;words&gt;]</code> | the commands, one command, or a search of commands and settings |
+
+Secrets are only for the tokens and keys that programs use and never read: see
+[Security → Secrets](security.md#secrets-for-the-agent-and-programs). After 0.4.0-rc1, the Secrets
+page of TorqOS Settings runs these same commands, except two that stay in a terminal:
+`request system secret show <name>` (the page never shows a value) and
+`request system secret set <name> file <path>`. On the page a value is typed twice in masked fields
+instead; a value pasted there stays in your clipboard. A use that waits for you is answered in the
+panel or with `approve <n>` and `deny <n>`, not on the page; and the page lists and ends what your
+agent may use without asking, and gives it for 60 or 480 minutes (as **Allow for…** in the panel
+does, and `allow … for <minutes>` here). See
+[When your agent asks to use a secret](security.md#when-your-agent-asks-to-use-a-secret).
 
 ## Configuration mode
 
@@ -114,9 +133,9 @@ typed at the `torqcli` prompt:
 
 | Command | Does |
 |---|---|
-| `torq doctor "<question>"` | ask the agent a question about the machine; it reads and explains, and proposes nothing (experimental; see [The agent](../guide/agent.md)) |
-| `torq agent propose "<ask>"` | as `doctor`, and the agent may propose one change |
-| `torq agent run [--share <dir>] [--] [<command>]` | run a program (Claude Code, say) as the agent's account, in a sandbox, sharing one directory |
+| `torq ask "<question>"` | ask your agent; the answer comes as it is written, and a change it proposes waits for you (`torq ask --forget` deletes the conversation; experimental; see [The agent](../guide/agent.md)) |
+| `torq agent instructions [edit \| clear]` | what your agent is always told: show it, edit it, remove it |
+| `torq agent run [--share <dir>] [--] [<command>]` | run a program as your agent's account, in a sandbox, sharing one directory |
 | `torq break-glass "<why>"` | in strict mode, the one way to a root shell: asks your password, records who and why, then opens it |
 | `torq setup` | first-boot setup (the image's console, as root, until change #1) |
 | `torq install` | the ISO installer (its console, as root) |

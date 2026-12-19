@@ -78,6 +78,17 @@ fn uid_of(passwd: &str, name: &str) -> Option<u32> {
     })
 }
 
+/// Whether `uid` is an agent's (ADR-051 3): any account with it that the broker's map names, or that
+/// is named as an agent account is (`torq-agent-…`, and the single `torq-agent` of before) — a folder
+/// of an agent's is never written from a backup, the map's or one left behind. And the same for the account a
+/// person's projects' VMs run as (`torq-project-…`): what the VMs keep was in the agent's home until 2026-12-18.
+fn agents_uid(passwd: &str, uid: u32, agents: &crate::agent::Limits) -> bool {
+    passwd.lines().any(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        f.len() >= 3 && f[2].parse() == Ok(uid) && (agents.serves(f[0]).is_some() || f[0] == "torq-agent" || f[0].starts_with(crate::socket::AGENT_PREFIX) || f[0].starts_with(crate::socket::PROJECT_PREFIX))
+    })
+}
+
 /// Bytes free on the file system `p` is on, and its size, for whoever is root.
 fn room_on(p: &Path) -> Result<(u64, u64)> {
     let s = rustix::fs::statvfs(p).with_context(|| format!("how much room {} has", p.display()))?;
@@ -246,10 +257,15 @@ impl Broker {
     }
 
     /// Who owns `tree`'s folder `first` on this machine, as the machine says, never the repository: the
-    /// account of that name for a home, the live folder's owner for a service's. Not root's, not the
-    /// agent's (the review of the backup, H1).
+    /// account of that name for a home, the live folder's owner for a service's. Not root's, not
+    /// any agent's (the review of the backup, H1; ADR-051 3), and not one no account owns.
     fn owner_here(&self, tree: &str, first: &str) -> Result<u32> {
         use std::os::unix::fs::MetadataExt;
+        // An agent's folder by its name too (ADR-051 3): the old single account's, after the update that
+        // removed it, is owned by a uid no account is named for, and a name is all that is left of it.
+        if first.starts_with("torq-agent") {
+            bail!("{} is an agent's: not restored from a backup", snapshot::written_out(tree, &[first.to_string()]));
+        }
         let passwd = fs::read_to_string(&self.backup.passwd).context("reading the accounts")?;
         let uid = if tree == "home" {
             uid_of(&passwd, first).with_context(|| format!("/home/{first}: no account named {first} on this machine: make it first, then restore"))?
@@ -261,8 +277,12 @@ impl Broker {
             }
             m.uid()
         };
-        if uid == 0 || uid_of(&passwd, crate::socket::AGENT) == Some(uid) {
-            bail!("{} is root's or the agent's: not restored from a backup", snapshot::written_out(tree, &[first.to_string()]));
+        // A folder whose owner no account is: a uid left behind, which a later account could be given.
+        if !passwd.lines().any(|l| l.split(':').nth(2).and_then(|u| u.parse::<u32>().ok()) == Some(uid)) {
+            bail!("{} is owned by uid {uid}, which no account on this machine is: not restored from a backup", snapshot::written_out(tree, &[first.to_string()]));
+        }
+        if uid == 0 || agents_uid(&passwd, uid, &self.agent_limits) {
+            bail!("{} is root's or an agent's: not restored from a backup", snapshot::written_out(tree, &[first.to_string()]));
         }
         Ok(uid)
     }
@@ -546,6 +566,20 @@ impl Broker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder is never restored from a backup into an agent's account's hands: the map's agents, an account named
+    /// as one, and the account a person's projects' VMs run as (ADR-062, amended 2026-12-18).
+    #[test]
+    fn an_agents_and_a_projects_accounts_folders_are_not_restored() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nalice:x:1000:100::/home/alice:/bin/sh\ntorq-agent-alice:x:990:990::/var/lib/torq-agent-alice:/sbin/nologin\ntorq-project-alice:x:989:989::/var/empty:/sbin/nologin\ntorq-agent-gone:x:988:988::/var/empty:/sbin/nologin\npostgres:x:71:71::/var/lib/postgresql:/sbin/nologin\n";
+        let agents = crate::agent::Limits { agents: [("torq-agent-alice".to_string(), "alice".to_string())].into(), settings: vec![] };
+        assert!(agents_uid(passwd, 990, &agents), "the map's agent");
+        assert!(agents_uid(passwd, 988, &agents), "named as an agent, in no map");
+        assert!(agents_uid(passwd, 989, &agents), "the projects' account");
+        assert!(agents_uid(passwd, 989, &crate::agent::Limits::default()), "the projects' account, whatever the map");
+        assert!(!agents_uid(passwd, 71, &agents), "a service's");
+        assert!(!agents_uid(passwd, 1000, &agents), "a person's");
+    }
 
     #[test]
     fn names_snapshots_and_keys() {

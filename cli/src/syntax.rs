@@ -18,6 +18,8 @@ pub enum Display {
     Set,
     /// With what is behind it: the files, commits, store paths.
     Detail,
+    /// What the settings below a place are when nothing sets them, where NixOS says (plain values).
+    Defaults,
     /// A comparison as the raw diff of the files (what the broker records).
     Diff,
 }
@@ -27,6 +29,7 @@ impl Display {
         match self {
             Display::Set => "set",
             Display::Detail => "detail",
+            Display::Defaults => "defaults",
             Display::Diff => "diff",
         }
     }
@@ -71,6 +74,16 @@ pub enum Op {
     ShowBackups,
     /// The secrets: whose, whether each has a value, what each may be used for (ADR-052).
     ShowSecrets,
+    /// `show system secrets allowed`: the grants of secret uses that hold.
+    ShowSecretsAllowed,
+    /// `show system agent`: your agent, what answers, its home and its limit, how long it keeps a conversation (ADR-060).
+    ShowAgent,
+    /// `show system agent activity [day <day> | conversation <id>]`: what your agent did, asked and read (ADR-057).
+    ShowAgentActivity(crate::agent::activity::View),
+    /// `show system agent sessions`: the conversations your agent keeps, newest first (ADR-067).
+    ShowAgentSessions,
+    /// `show system secrets waiting`: your agent's uses that wait for your answer.
+    ShowSecretsWaiting,
     ShowServices,
     /// `show system ledger [<count>]`: the ledger itself — every change, refused and failed ones too.
     ShowLedger { count: Option<usize> },
@@ -134,6 +147,8 @@ pub enum Request {
     Revert { change: u64 },
     /// Apply a proposal someone else made (the agent's: ADR-041), after showing it and asking.
     Apply { proposal: u64 },
+    /// Decline a waiting proposal (ADR-051, amended): never applied after; who may, the broker says.
+    Decline { proposal: u64 },
     /// Say no more of where the ledger and the repository disagree, on the record.
     LedgerAcknowledge,
     /// A snapshot of the data now (ADR-038).
@@ -146,6 +161,8 @@ pub enum Request {
     BackupKey { name: String },
     /// A secret (ADR-052): its value set, deleted or shown, or its rule changed; `user`: a person's own, not the system's.
     Secret { name: String, user: Option<String>, act: crate::secrets::Act },
+    /// A grant of secret uses to your agent, its end, or your answer to a use that waits (the broker's, ledgered).
+    SecretApproval(crate::secrets::Approval),
     /// Put a path back from a declared backup (`None`: its newest snapshot).
     Restore { name: String, snapshot: Option<String>, path: String },
     /// This machine's key for the remote (ADR-036), made the first time.
@@ -160,10 +177,16 @@ pub enum Request {
     Pull,
     /// The newest TorqOS (`all`: every input) into the candidate.
     Update { all: bool, detail: bool },
-    /// Session trust (ADR-042): the agent's untainted proposals in one's own folder apply without asking, for `minutes`.
-    Trust { minutes: u32 },
-    /// End one's trust in the agent.
-    TrustRevoke,
+    /// Erase what one's own agent remembers of the conversation (ADR-051 9), as `torq ask --forget`.
+    AgentForget,
+    /// Start a new conversation and make it current (ADR-067).
+    AgentNew,
+    /// Make another of the kept conversations current.
+    AgentSelect { id: String },
+    /// Name a conversation: a person's name, which the model never overwrites.
+    AgentRename { id: String, title: String },
+    /// Delete a conversation (the one being answered is stopped first).
+    AgentDelete { id: String },
     /// An earlier configuration's software into the candidate.
     SoftwareRollback { n: usize, detail: bool },
 }
@@ -272,6 +295,13 @@ pub fn render(op: &Op) -> String {
         Op::ShowSnapshots => "show system snapshots".into(),
         Op::ShowBackups => "show system backups".into(),
         Op::ShowSecrets => "show system secrets".into(),
+        Op::ShowSecretsAllowed => "show system secrets allowed".into(),
+        Op::ShowSecretsWaiting => "show system secrets waiting".into(),
+        Op::ShowAgent => "show system agent".into(),
+        Op::ShowAgentActivity(crate::agent::activity::View::Days) => "show system agent activity".into(),
+        Op::ShowAgentActivity(crate::agent::activity::View::Day(d)) => format!("show system agent activity day {d}"),
+        Op::ShowAgentActivity(crate::agent::activity::View::Conversation(c)) => format!("show system agent activity conversation {c}"),
+        Op::ShowAgentSessions => "show system agent sessions".into(),
         Op::ShowServices => "show services".into(),
         Op::ShowLedger { count: None } => "show system ledger".into(),
         Op::ShowLedger { count: Some(n) } => format!("show system ledger {n}"),
@@ -288,12 +318,17 @@ pub fn render(op: &Op) -> String {
             Request::Password { user: Some(u) } => format!("request system password {}", quote(u)),
             Request::Revert { change } => format!("request system revert {change}"),
             Request::Apply { proposal } => format!("request system apply {proposal}"),
-            Request::Trust { minutes } => format!("request system agent trust {minutes}"),
-            Request::TrustRevoke => "request system agent trust revoke".into(),
+            Request::Decline { proposal } => format!("request system decline {proposal}"),
+            Request::AgentForget => "request system agent forget".into(),
+            Request::AgentNew => "request system agent new".into(),
+            Request::AgentSelect { id } => format!("request system agent session {id}"),
+            Request::AgentRename { id, title } => format!("request system agent rename {id} {}", quote(title)),
+            Request::AgentDelete { id } => format!("request system agent delete {id}"),
             Request::RestoreData { change, path } => format!("request system snapshot restore {change} {path}"),
             Request::SnapshotTake => "request system snapshot take".into(),
             Request::BackupKey { name } => format!("request system backup key {}", quote(name)),
             Request::Secret { name, user, act } => format!("request system secret {} {name}{}{}", act.verb(), act.rest(), user.as_ref().map(|u| format!(" user {}", quote(u))).unwrap_or_default()),
+            Request::SecretApproval(a) => format!("request system secret {}", a.line()),
             Request::Restore { name, snapshot: None, path } => format!("request system restore {} {path}", quote(name)),
             Request::Restore { name, snapshot: Some(s), path } => format!("request system restore {} {s} {path}", quote(name)),
             Request::SnapshotDelete { change } => format!("request system snapshot delete {change}"),
@@ -368,6 +403,7 @@ mod tests {
             (Mode::Operational, Op::ShowActive { path: vec![], display: None }),
             (Mode::Operational, Op::ShowActive { path: v("users dev"), display: set }),
             (Mode::Operational, Op::ShowActive { path: v("system"), display: detail }),
+            (Mode::Operational, Op::ShowActive { path: v("services openssh"), display: Some(Display::Defaults) }),
             (Mode::Operational, Op::ShowCommits { display: None }),
             (Mode::Operational, Op::ShowCommits { display: detail }),
             (Mode::Operational, Op::ShowRollback { n: 3, compare: None, display: None }),
@@ -396,20 +432,47 @@ mod tests {
             (Mode::Operational, Op::Request(Request::Password { user: Some("dana".into()) })),
             (Mode::Operational, Op::Request(Request::Revert { change: 12 })),
             (Mode::Operational, Op::Request(Request::Apply { proposal: 12 })),
-            (Mode::Operational, Op::Request(Request::Trust { minutes: 30 })),
-            (Mode::Operational, Op::Request(Request::TrustRevoke)),
+            (Mode::Operational, Op::Request(Request::Decline { proposal: 12 })),
+            (Mode::Operational, Op::Request(Request::AgentForget)),
+            (Mode::Operational, Op::ShowAgentSessions),
+            (Mode::Operational, Op::Request(Request::AgentNew)),
+            (Mode::Operational, Op::Request(Request::AgentSelect { id: "torq-1765500000-2".into() })),
+            (Mode::Operational, Op::Request(Request::AgentRename { id: "torq-1765500000-2".into(), title: "Wi-Fi drops".into() })),
+            (Mode::Operational, Op::Request(Request::AgentDelete { id: "torq-1765500000-2".into() })),
             (Mode::Operational, Op::Request(Request::RestoreData { change: 12, path: "/home/alice/a".into() })),
             (Mode::Operational, Op::Request(Request::SnapshotTake)),
             (Mode::Operational, Op::Request(Request::BackupKey { name: "nas".into() })),
             (Mode::Operational, Op::ShowSecrets),
+            (Mode::Operational, Op::ShowSecretsAllowed),
+            (Mode::Operational, Op::ShowSecretsWaiting),
+            (Mode::Operational, Op::ShowAgent),
+            (Mode::Operational, Op::ShowAgentActivity(crate::agent::activity::View::Days)),
+            (Mode::Operational, Op::ShowAgentActivity(crate::agent::activity::View::Day("2026-11-17".into()))),
+            (Mode::Operational, Op::ShowAgentActivity(crate::agent::activity::View::Conversation("0fa37e66".into()))),
+            (Mode::Operational, Op::Request(Request::SecretApproval(crate::secrets::Approval::Grant { name: "gh".into(), user: Some("dev".into()), minutes: 480 }))),
+            (Mode::Operational, Op::Request(Request::SecretApproval(crate::secrets::Approval::Grant { name: "ci".into(), user: None, minutes: 5 }))),
+            (Mode::Operational, Op::Request(Request::SecretApproval(crate::secrets::Approval::Grant { name: "all".into(), user: None, minutes: 30 }))),
+            (Mode::Operational, Op::Request(Request::SecretApproval(crate::secrets::Approval::Revoke { name: None, user: None }))),
+            (Mode::Operational, Op::Request(Request::SecretApproval(crate::secrets::Approval::Revoke { name: Some("gh".into()), user: None }))),
+            (Mode::Operational, Op::Request(Request::SecretApproval(crate::secrets::Approval::Revoke { name: Some("gh".into()), user: Some("dev".into()) }))),
+            (Mode::Operational, Op::Request(Request::SecretApproval(crate::secrets::Approval::Answer { n: 7, approved: true, rest: false }))),
+            (Mode::Operational, Op::Request(Request::SecretApproval(crate::secrets::Approval::Answer { n: 7, approved: false, rest: false }))),
+            (Mode::Operational, Op::Request(Request::SecretApproval(crate::secrets::Approval::Answer { n: 7, approved: false, rest: true }))),
+            (Mode::Operational, Op::Request(Request::Secret { name: "gh".into(), user: Some("dev".into()), act: crate::secrets::Act::Approve(torq_wire::secrets::Approve::WithoutAsking) })),
+            (Mode::Operational, Op::Request(Request::Secret { name: "all".into(), user: None, act: crate::secrets::Act::Allow(crate::secrets::Grant::Https("api.github.com".into())) })),
+            (Mode::Operational, Op::Request(Request::Secret { name: "revoke".into(), user: Some("dev".into()), act: crate::secrets::Act::Allow(crate::secrets::Grant::Agent(None)) })),
+            (Mode::Operational, Op::Request(Request::Secret { name: "7".into(), user: None, act: crate::secrets::Act::Approve(torq_wire::secrets::Approve::EachUse) })),
             (Mode::Operational, Op::Request(Request::Secret { name: "gh".into(), user: None, act: crate::secrets::Act::Set })),
             (Mode::Operational, Op::Request(Request::Secret { name: "deploy".into(), user: Some("dev".into()), act: crate::secrets::Act::SetFile("/home/dev/.ssh/id_ed25519".into()) })),
             (Mode::Operational, Op::Request(Request::Secret { name: "gh".into(), user: Some("dev".into()), act: crate::secrets::Act::Show })),
             (Mode::Operational, Op::Request(Request::Secret { name: "gh".into(), user: Some("sam".into()), act: crate::secrets::Act::Delete })),
             (Mode::Operational, Op::Request(Request::Secret { name: "gh".into(), user: None, act: crate::secrets::Act::Allow(crate::secrets::Grant::Https("api.github.com".into())) })),
             (Mode::Operational, Op::Request(Request::Secret { name: "k".into(), user: Some("dev".into()), act: crate::secrets::Act::Disallow(crate::secrets::Grant::Ssh("github.com".into())) })),
-            (Mode::Operational, Op::Request(Request::Secret { name: "gh".into(), user: None, act: crate::secrets::Act::Allow(crate::secrets::Grant::Agent) })),
-            (Mode::Operational, Op::Request(Request::Secret { name: "gh".into(), user: Some("dev".into()), act: crate::secrets::Act::Approve(torq_wire::secrets::Approve::Never) })),
+            (Mode::Operational, Op::Request(Request::Secret { name: "anthropic".into(), user: Some("dev".into()), act: crate::secrets::Act::Allow(crate::secrets::Grant::Model(torq_wire::secrets::Provider::Anthropic)) })),
+            (Mode::Operational, Op::Request(Request::Secret { name: "shared".into(), user: None, act: crate::secrets::Act::Disallow(crate::secrets::Grant::Model(torq_wire::secrets::Provider::Anthropic)) })),
+            (Mode::Operational, Op::Request(Request::Secret { name: "gh".into(), user: None, act: crate::secrets::Act::Allow(crate::secrets::Grant::Agent(Some("dev".into()))) })),
+            (Mode::Operational, Op::Request(Request::Secret { name: "gh".into(), user: Some("dev".into()), act: crate::secrets::Act::Disallow(crate::secrets::Grant::Agent(None)) })),
+            (Mode::Operational, Op::Request(Request::Secret { name: "gh".into(), user: Some("dev".into()), act: crate::secrets::Act::Approve(torq_wire::secrets::Approve::EachUse) })),
             (Mode::Operational, Op::Request(Request::Restore { name: "nas".into(), snapshot: None, path: "/home/alice/a".into() })),
             (Mode::Operational, Op::Request(Request::Restore { name: "nas".into(), snapshot: Some("4bd1d0c5".into()), path: "/var/lib/pg".into() })),
             (Mode::Operational, Op::Request(Request::SnapshotDelete { change: 12 })),
@@ -476,6 +539,90 @@ mod tests {
         ]
     }
 
+    /// The commands of grants and answers (ADR-051, amended 2026-11-13) beside the ones `allow` and `approve` had: each line means one thing. A
+    /// secret named as one of the new words keeps every command it had; where the two would meet, the line is
+    /// refused or reads as the new word, never as either.
+    #[test]
+    fn a_grant_and_an_answer_are_never_mistaken_for_a_rule() {
+        use crate::secrets::{Act, Approval, Grant};
+        use torq_wire::secrets::Approve;
+        let read = |line: &str| parse_line(Mode::Operational, &line.split(' ').map(String::from).collect::<Vec<_>>()).map(|(op, _)| op);
+        let request = |line: &str| match read(&format!("request system secret {line}")) {
+            Ok(Op::Request(r)) => r,
+            other => panic!("{line}: {other:?}"),
+        };
+        let grant = |name: &str, user: Option<&str>, minutes: u32| Request::SecretApproval(Approval::Grant { name: name.into(), user: user.map(String::from), minutes });
+        let rule = |name: &str, user: Option<&str>, act: Act| Request::Secret { name: name.into(), user: user.map(String::from), act };
+        assert_eq!(request("allow gh for 1"), grant("gh", None, 1));
+        assert_eq!(request("allow gh for 480 user dev"), grant("gh", Some("dev"), 480));
+        assert_eq!(request("allow revoke"), Request::SecretApproval(Approval::Revoke { name: None, user: None }));
+        assert_eq!(request("allow revoke all"), Request::SecretApproval(Approval::Revoke { name: None, user: None }));
+        assert_eq!(request("allow revoke gh"), Request::SecretApproval(Approval::Revoke { name: Some("gh".into()), user: None }));
+        // Whose secret, as a grant says it.
+        assert_eq!(request("allow revoke gh user dev"), Request::SecretApproval(Approval::Revoke { name: Some("gh".into()), user: Some("dev".into()) }));
+        assert_eq!(request("approve 7"), Request::SecretApproval(Approval::Answer { n: 7, approved: true, rest: false }));
+        assert_eq!(request("deny 7"), Request::SecretApproval(Approval::Answer { n: 7, approved: false, rest: false }));
+        assert_eq!(request("deny 7 session"), Request::SecretApproval(Approval::Answer { n: 7, approved: false, rest: true }));
+        // A grant is one named secret for 1 to 480 minutes. The kinds that went ("this session", the word for
+        // holding under untrusted text, all secrets at once: `allow all for 5` is read below, as the one secret
+        // named all) and the words rules had for when a person is asked are no commands: none is accepted and
+        // then does nothing.
+        for no in [
+            "allow gh for 0", "allow gh for 481", "allow gh for", "allow gh session", "allow gh session user dev", "allow gh for 30 tainted-too", "allow gh tainted-too", "allow all for 30 tainted-too", "allow all session", "allow all",
+            "allow all revoke", "approve gh", "approve gh first-use", "approve gh never", "approve gh never-even-tainted", "approve 0", "deny gh", "deny", "deny 7 session user dev", "approve 7 session",
+            "allow revoke gh all", "allow revoke all gh", "allow revoke user dev", "allow revoke all user dev",
+        ] {
+            assert!(read(&format!("request system secret {no}")).is_err(), "{no}");
+        }
+        // The commands there were, as they were: of any secret, one named as a word of these commands too.
+        assert_eq!(request("allow gh agent dev"), rule("gh", None, Act::Allow(Grant::Agent(Some("dev".into())))));
+        assert_eq!(request("allow gh agent user dev"), rule("gh", Some("dev"), Act::Allow(Grant::Agent(None))));
+        assert_eq!(request("approve gh each-use user dev"), rule("gh", Some("dev"), Act::Approve(Approve::EachUse)));
+        assert_eq!(request("approve gh without-asking user dev"), rule("gh", Some("dev"), Act::Approve(Approve::WithoutAsking)));
+        assert_eq!(request("approve 7 each-use"), rule("7", None, Act::Approve(Approve::EachUse)), "a secret named 7: its rule, not an answer");
+        for name in ["all", "revoke", "session", "for", "tainted-too", "deny", "allowed", "waiting"] {
+            assert_eq!(request(&format!("allow {name} https api.github.com user dev")), rule(name, Some("dev"), Act::Allow(Grant::Https("api.github.com".into()))), "{name}");
+            assert_eq!(request(&format!("allow {name} ssh github.com")), rule(name, None, Act::Allow(Grant::Ssh("github.com".into()))), "{name}");
+            assert_eq!(request(&format!("allow {name} agent dev")), rule(name, None, Act::Allow(Grant::Agent(Some("dev".into())))), "{name}");
+            assert_eq!(request(&format!("allow {name} agent user dev")), rule(name, Some("dev"), Act::Allow(Grant::Agent(None))), "{name}");
+            assert_eq!(request(&format!("disallow {name} agent user dev")), rule(name, Some("dev"), Act::Disallow(Grant::Agent(None))), "{name}");
+            assert_eq!(request(&format!("approve {name} without-asking")), rule(name, None, Act::Approve(Approve::WithoutAsking)), "{name}");
+            assert_eq!(request(&format!("delete {name}")), rule(name, None, Act::Delete), "{name}");
+        }
+        // A secret named as a word of a grant is granted by that name where the name stands (`all` is a name like
+        // any other now)...
+        assert_eq!(request("allow for for 5"), grant("for", None, 5));
+        assert_eq!(request("allow all for 5"), grant("all", None, 5));
+        // ...but `revoke` stands where the name does, and is read as itself: `revoke for` ends the grant of a secret
+        // named for.
+        assert_eq!(request("allow revoke for"), Request::SecretApproval(Approval::Revoke { name: Some("for".into()), user: None }));
+        assert!(read("request system secret allow revoke for 5").is_err());
+        assert_eq!(request("allow revoke session user dev"), Request::SecretApproval(Approval::Revoke { name: Some("session".into()), user: Some("dev".into()) }));
+        assert_eq!(read("show system secrets allowed").unwrap(), Op::ShowSecretsAllowed);
+        assert_eq!(read("show system secrets waiting").unwrap(), Op::ShowSecretsWaiting);
+        assert_eq!(read("show system secrets").unwrap(), Op::ShowSecrets);
+        // A word that is no number of a waiting use is said to be that, not a change's number; the number may be
+        // written as the list writes numbers.
+        assert_eq!(format!("{:#}", read("request system secret deny gh").unwrap_err()), "'gh' is not a number (the numbers of uses that wait: 1, 2, …)");
+        assert_eq!(format!("{:#}", read("request system secret deny").unwrap_err()), "needs <use> (the waiting use's number, from show system secrets waiting)");
+        assert_eq!(request("deny #7"), Request::SecretApproval(Approval::Answer { n: 7, approved: false, rest: false }));
+    }
+
+    /// `show system agent activity`: by day, one day, one conversation; a word that is no day or no id is said to
+    /// be that.
+    #[test]
+    fn the_agents_activity_is_read_by_day_or_by_conversation() {
+        use crate::agent::activity::View;
+        let read = |line: &str| parse_line(Mode::Operational, &line.split(' ').map(String::from).collect::<Vec<_>>()).map(|(op, _)| op);
+        assert_eq!(read("show system agent activity").unwrap(), Op::ShowAgentActivity(View::Days));
+        assert_eq!(read("show system agent activity day 2026-11-17").unwrap(), Op::ShowAgentActivity(View::Day("2026-11-17".into())));
+        assert_eq!(read("show system agent activity conversation 0fa37e66").unwrap(), Op::ShowAgentActivity(View::Conversation("0fa37e66".into())));
+        assert_eq!(read("sh sys ag act conv 0fa37e66").unwrap(), Op::ShowAgentActivity(View::Conversation("0fa37e66".into())), "abbreviated as every command is");
+        assert_eq!(format!("{:#}", read("show system agent activity day today").unwrap_err()), "'today' is not a day (YYYY-MM-DD, as 2026-11-17: show system agent activity lists the days kept)");
+        assert_eq!(format!("{:#}", read("show system agent activity conversation ../x").unwrap_err()), "'../x' is not a conversation's id (letters, digits and dashes: show system agent activity lists them)");
+        assert_eq!(read("show system agent").unwrap(), Op::ShowAgent, "the agent alone: its home and its limit (ADR-060)");
+    }
+
     /// Every operation, rendered as it is typed, parses back to itself.
     #[test]
     fn every_op_round_trips() {
@@ -502,7 +649,7 @@ mod tests {
             (Mode::Configuration, "top top show", "'top' is not a word here (after `top`) (one of: commit, delete, edit"),
             (Mode::Operational, "exit now", "'now' is not a word here: nothing may follow `exit`"),
             (Mode::Operational, "show packages", "needs <word> (words to search for, in names and descriptions)"),
-            (Mode::Operational, "show system", "not a whole command: one of these may follow: alarms, backups, commit, desktop, ledger, proposals, remote, rollback, secrets, snapshots, storage, uptime"),
+            (Mode::Operational, "show system", "not a whole command: one of these may follow: agent, alarms, backups, commit, desktop, ledger, proposals, remote, rollback, secrets, snapshots, storage, uptime"),
             (Mode::Operational, "request system revert x", "'x' is not a number (change numbers: 1, 2, …)"),
             (Mode::Configuration, "up 0", "'0' is out of range: levels go from 1 to 10000"),
             (Mode::Configuration, "commit check comment x", "'comment' is not a word here: nothing may follow `commit check`"),
@@ -547,13 +694,13 @@ mod tests {
         for (mode, line, want) in [
             (o, "show system commit | display set", "'set' is not a view (after `| display`) (one of: detail)"),
             (o, "show system alarms | display diff", "'diff' is not a view (after `| display`) (one of: detail)"),
-            (o, "show configuration | display diff", "'diff' is not a view (after `| display`) (one of: detail, set)"),
+            (o, "show configuration | display diff", "'diff' is not a view (after `| display`) (one of: detail, set, defaults)"),
             (o, "show system rollback 1 compare 0 | display set", "'set' is not a view (after `| display`) (one of: diff)"),
             (o, "show configuration | display set | display detail", "'display' is not a word here (after `show configuration | display set |`)"),
             (o, "show system commit extra", "'extra' is not a word here: nothing may follow `show system commit`"),
             (o, "show system rollback 1 compare", "needs <number> (the configuration to compare with)"),
             (c, "show | compare | display set", "'set' is not a view (after `| display`) (one of: diff)"),
-            (c, "show | display diff", "'diff' is not a view (after `| display`) (one of: detail, set)"),
+            (c, "show | display diff", "'diff' is not a view (after `| display`) (one of: detail, set, defaults)"),
             (o, "show system commit | count", "'count' is not a word here (after `show system commit |`): lines are counted with `| wc -l`"),
             (o, "show services | match ssh", "lines are matched with `| grep <pattern>`"),
         ] {

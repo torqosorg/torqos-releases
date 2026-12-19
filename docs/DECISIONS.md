@@ -8,6 +8,9 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
 - **Decision:** NixOS. The whole system is a declarative config; every change is a generation.
 - **Consequences:** Reversibility by construction; steeper learning curve hidden behind UI/AI;
   non-FHS binaries need nix-ld/Flatpak/Distrobox. User count is not a goal — quality is.
+- **Amended (2026-12-12, the owner):** TorqOS follows **nixos-unstable**, not a NixOS release's branch: one
+  nixpkgs for the base, the desktop and COSMIC (ADR-045's last amendment). The initial choice was the 26.05
+  release.
 
 ## ADR-002 — Owner-only Secure Boot keys, no shim, Microsoft removed by default
 - **Deferred by ADR-019** (later, not planned now).
@@ -84,6 +87,16 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
   `KNOWN-GAPS.md`): a broken ledger, a HEAD that does not descend from the recorded commit, or
   leftover git lock files other than `index.lock`. Until the boot-time hook lands, a machine that
   lost power mid-switch runs whatever generation it booted until the next broker command.
+- **Amended 2026-11-15 — the boot-time hook exists:** it landed with commit confirmed (ADR-016's
+  work, 2026-10-30) and this entry was not brought up to date. The unit `torq-confirm-boot` runs
+  `expire-confirm --reboot` at every start, and `expire-confirm`, like every operation that changes
+  the machine, reconciles first. An apply or revert cut by power is therefore mended at the next
+  start with nobody there: the config reset to the last ledgered commit, rebuilt, and ledgered
+  `interrupted` with `reconciled_by: broker` (the cut commit kept under `refs/torq/discarded/`).
+  It only restores the last ledgered state; nothing new is applied. Boot does not wait for it, and
+  the broker is busy while it runs. What it cannot settle (the states above that need a human) is
+  left as before: `status` says the operation was interrupted, `propose` refuses, and a person runs
+  `reconcile`. Tested for an apply cut inside the rebuild: `tests/nix-cache.nix`.
 
 ## ADR-011 — Installed software is data in the config repo, not Nix code
 - **Context:** Installing software is the most common change anyone makes, and the agent will make
@@ -414,9 +427,68 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
   organisation, and `torq.releases.url` names `torqosorg/torqos-releases`. Changed outright, because no
   machine took TorqOS from the releases then (the two in use took it from a `path:` folder). Once machines
   track the releases, a move must not be done this way: a release's signature is checked only for a lock
-  at *that* address (`broker/src/inputs.rs` `is_release`, torqcli's `release_commit`), so a machine still
+  at *that* address (then `broker/src/inputs.rs` `is_release` and torqcli's `release_commit`; since the amendment below, `torq_wire::releases`), so a machine still
   locked at the old one would update unchecked. The old address has to stay a release address, signature
   required, and `request system update` move the machine to the new one.
+- **Amended 2026-11-12 — the releases' earlier address stays the releases:** the amendment above assumed no
+  machine took TorqOS from the releases. That was true of the machines in use, but not of what anyone can
+  install: the v0.3.2 image is public, and a machine made from it names the releases as
+  `netstacks/torqos-releases` (GitHub redirects that name to `torqosorg`). The v0.4.0-rc1 release-path check on
+  two machines made from the published images (2026-11-12) showed what followed. 0.3.2 checked a source at its
+  own address and took 0.4.0 checked; after the update, 0.4.0 did not count that address as the releases, so
+  every later update through it would have gone unchecked, with nothing said. Fixed for 0.4.0:
+  - **One rule, these addresses:** which repositories are the releases is one rule for torqcli and the broker
+    (`torq_wire::releases`): exactly their address now (`torq.releases.url`) and their earlier ones
+    (`torq.releases.former`, by default `https://github.com/netstacks/torqos-releases`), written to
+    `/etc/torq/releases.json`. An address is compared in these spellings only: any scheme, without user
+    information, the scheme's default port, `www.`, `.git` or a final `/`, percent-escapes decoded, in any case.
+    Any other spelling is another address, not the releases.
+  - **As git only:** a git lock at either address is the releases. Its commit must be signed by the release key,
+    checked at lock (torqcli) and at apply (the broker), against the releases at their address now. A tarball of
+    them is refused at lock and at apply, since it is not bound to the commit whose signature is checked, as a git
+    lock's tree is. Exactly these are refused as tarballs: a `github:`, `gitlab:` or `sourcehut:` lock naming the
+    releases' owner and repository (with or without a `host`; for `gitlab:` and `sourcehut:` that is broader than
+    needed, and harmless: the same mirror as `git+https://` is not the releases and passes as any other source); and
+    a `tarball` or `file` lock at a releases address or under it (`…/archive/…`, `….git/archive/…`), or for a GitHub
+    address under GitHub's tarball hosts for it (`codeload.github.com/<owner>/<repo>/…`,
+    `api.github.com/repos/<owner>/<repo>/…`). Any such tarball is refused in any changed node, not only TorqOS's
+    (a release's file used as some other input would be too: harmless, and said here). A tarball of the releases
+    served from any other host is another address, not refused and not checked (KNOWN-GAPS 6zze). A tarball lock
+    already in a machine's lock is left as it is when something else changes: refusing it then would leave the
+    machine unable to change anything.
+  - **What the lock names and what it takes agree:** Nix compares `flake.nix` with a lock's `original` only, and
+    builds its `locked`, so a lock-only change could keep the source reading as the releases while taking TorqOS
+    from elsewhere, with no signature asked (found by the review, shown with Nix on 2026-11-12). Any change to the
+    lock, whatever part of it changed (a node's `locked`, its `original` or `inputs`, the root's inputs, a node
+    added), is looked at. The broker refuses a lock in which any node that differs from the old lock, or the node the
+    root's `torq` input resolves to (by name, or through other inputs with `follows`; whether it changed or not), has
+    an `original` naming the releases and a `locked` that is not the releases at all. A `torq` input that leads to no
+    node (missing, a path that does not resolve or goes round) is refused too. A source honestly moved away moves
+    `original` and `flake.nix` with it: shown as a change of source, and allowed.
+  - **Not covered yet: TorqOS's other inputs.** What is signed is TorqOS's own tree. The machine's lock also pins
+    the inputs TorqOS takes (`nixpkgs`, followed by the machine's `nixpkgs.follows = "torq/nixpkgs"`, and
+    `microvm`), and a lock-only change to those is checked only for its hash: shown with Nix on 2026-11-12, a
+    lock whose `nixpkgs` node alone is rewritten builds the other nixpkgs while TorqOS stays at its signed commit
+    (KNOWN-GAPS 6zzj). So "what is built is what the release key signed" holds for TorqOS's own tree, not yet for
+    the system around it.
+  - **The setting:** every TorqOS machine has `/etc/torq/releases.json` (modules/releases.nix writes it). If it is
+    missing or cannot be read, the broker refuses any change to the lock rather than treating nothing as the
+    releases. Fields it does not know are passed by, so that a broker reading a newer TorqOS's setting (during an
+    upgrade, after a rollback) still works.
+  - **The move:** `request system update` on a machine whose source is a `git+https://` source at an earlier
+    address moves it to the address now (its `?ref=` kept), in the candidate, with "TorqOS's releases have a new
+    address: the update moves this machine's source from … to …" and the change shown under
+    `[edit system software torq]`. It is part of the update's own system change, so it asks for no approval an
+    update does not already ask. It does take more steps: the quick "Install it now?" of a one-shot update is not
+    offered for it (the change is to be read in full), so it is `request system update`, `configure`,
+    `show | compare`, `commit`. A `github:` source at an earlier address is not moved: it is refused, as above.
+  - **What older TorqOS does cannot be changed.** A 0.3.2 machine pointed by hand at `torqosorg/torqos-releases`
+    takes it unchecked (KNOWN-GAPS 6zzg); its default path, its own address, redirected, is checked. A machine on
+    0.4.0-rc1 whose source is still `netstacks/torqos-releases` (one updated there from 0.3.2) has the hole: rc1
+    does not check that address, so on rc1 set the `torqosorg` address by hand first, which rc1 does check
+    (KNOWN-GAPS 6zzh). Both rely on GitHub's redirect: nobody may create a repository named
+    `netstacks/torqos-releases`, and the `netstacks` account must not be renamed or deleted (which would free
+    the name).
 
 ## ADR-029 — TorqOS names itself, as a NixOS derivative
 - **Context:** A TorqOS machine said it was NixOS everywhere it names itself: `/etc/os-release`
@@ -465,6 +537,9 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
   `nix flake check` on torq5 before each merge to `main`. CI's `test` runs for pull requests, by
   hand, and as the first step of every release. And aarch64 is set aside: no images until x86_64
   has a stable release (the flake still defines it; image.yml's matrix has it commented out).
+- **Amended (2026-12-06, the owner):** torq5 stopped booting on 2026-12-05 and was deleted from the ESXi host
+  after its data was copied off. The dev machine and check host is now peterTorq, an x86_64 VM on the same ESXi
+  server (8 vCPU, 32 GB, nested virtualisation on), repository `~/torqos`. Nothing else in this decision changes.
 
 ## ADR-031 — The ISO installer writes the image, and detects the hardware
 - **Context:** M2's last piece is TorqOS on real hardware: an ISO to boot from a USB stick that
@@ -497,7 +572,7 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
      last: the disk's start and end (an earlier table and its backup) are zeroed first and
      everything else written and synced before it, so whatever stops the write — a power cut, a
      reset, the process killed — the disk has no partition table, and no half-written system to
-     start from. A failure once writing began — writing, reading back, or detecting the hardware
+     start from. A failure once writing began — writing, reading back, or leaving the hardware file
      below — clears the disk's partition tables (its start, the image's backup, the disk's end).
      No key stops it mid-write: the terminal's signal keys are off (or nothing is offered),
      Ctrl-Alt-Del starts nothing on the installer, and the power, reboot, suspend and hibernate
@@ -508,7 +583,8 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
      cannot be looked for (blkid failing), nothing is
      written. Disks with sectors larger than 512 bytes are not offered: the image's partition
      table is in 512-byte sectors;
-  5. detects this machine's hardware (`nixos-generate-config --show-hardware-config
+  5. detects this machine's hardware (before step 4's write since 2026-11-12, so a detection that
+     fails writes nothing; `nixos-generate-config --show-hardware-config
      --no-filesystems`, on the ISO only — installed machines have no installer tools, 37bed79) and
      writes it, with the image's file systems, into the new disk's root as
      `/var/lib/torq/install/hardware-configuration.nix`;
@@ -614,6 +690,14 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
   option 2, Rust), removing Python entirely. Either is a change to what writes the boot menu: it needs
   `tests/boot.nix` (the check `boot`) passing on it and a second reviewer (ADR-033), and is not done
   here. Lanzaboote stays deferred to Secure Boot (ADR-033, amended).
+- **Amended (2026-12-12): the budget is 1300 MB, raised once and said why.** Following nixos-unstable
+  (ADR-045's last amendment) took a new machine's closure from 1276 to 1289 MB (522 store paths, from 552):
+  nixpkgs' own source tree, which every image carries (ADR-039), is 12 MB larger, Python 10 MB larger
+  (3.13 → 3.14, kept for the boot writer), and the booted kernel image about 1 MB (it replaces the plain
+  image, so only the difference counts). Nothing TorqOS added: its own fastfetch copy is smaller (the
+  unwrapped program, 6 MB, not the old minimal wrapper's 13), and systemd's and the kernel modules' own
+  packages moved a few MB either way. 1300 keeps the same small headroom; the next lowering comes from
+  what TorqOS sheds, never from a bump alone.
 
 ## ADR-033 — Python leaves with systemd-boot's installer: Lanzaboote now, Secure Boot later
 - **Status:** decided, 2026-11-03 (the owner: option 1); **deferred** the same day (the owner),
@@ -1116,6 +1200,11 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
   changed input itself and checks its hash and signature.
 
 ## ADR-041 — The agent's account: `torq-agent`, and what it may propose
+- **Amended 2026-11-16: removed in phase 2 of ADR-055** — nothing of the account, the list (`mayPropose`) or
+  `torq agent run`. What went is what this ADR says of TorqOS's own agent beside the tools (M5's doctor, its
+  session notes in the agent's home) and of trust applying a proposal: every proposal of an agent's waits for a
+  person. The rest stands as amended by ADR-051 3 (one account per person).
+- **Amended by ADR-051** (3, built 2026-11-10): one agent account per person, `torq-agent-<person>`, in place of the one `torq-agent` of 1; `torq.agent.mayPropose.users` replaced by `torq.agent.people`.
 - **Status:** accepted (the owner, 2026-11-04: "do it"); 1–4 built 2026-11-05, 5 designed and next. ADR-035's account lever, after ADR-040 (the socket). The owner:
   people will drive TorqOS with the AI tools they already use — Claude Code first — so the account
   is made to be one such a tool can run as, not only TorqOS's own agent (M5).
@@ -1182,6 +1271,15 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
   model, tools or prompts (M5).
 
 ## ADR-042 — The agent's runtime: doctor mode, the model, the tool boundary
+- **Amended 2026-11-16: removed in phase 2 of ADR-055.** Doctor mode (1, 2: `torq doctor`, `torq-doctor`, its
+  prompts), the model and its settings (3, 4: `torq agent doctor …`, `torq agent model …`, llama.cpp's unit, the
+  model client), `torq agent propose` (6, as a command) and session trust (7: `request system agent trust`,
+  `trust-grant`, `trust-revoke`) are gone. What stands: the tool boundary (5), now torq-mcp's (the closed set of
+  tools, their cleaning and bounds, `propose_change` as words of the tree); the broker's record of an agent's
+  sessions and what they report reading (6), with every session now marked from its start; what could cut the
+  machine off applied only as a commit confirmed. The journal's setting is `torq agent journal`. What follows
+  is the record of what was decided and built then.
+- **Amended by ADR-051 (step 2)** (3, built 2026-11-10): 1 is no longer so — each person's agent is resident, `torq-agent@<person>.service` on its socket, holding their conversation and running one task at a time, each still its own process with its own session and record (`torq ask`); `torq doctor` and `torq agent propose` stay one question, one process.
 - **Status:** proposed (2026-11-07); built (status updated 2026-11-11 from ROADMAP M5): doctor mode (1–5) on `work/w3`, Proposals (6) and Session trust (7) on `work/w5`, all 2026-11-07, in v0.3.x, the taint held by the broker, amended from their design as each says; `tests/doctor.nix`, `tests/agent-proposals.nix` and `tests/commit-at.nix` ran green in the v0.3.2 release run (CI 42667820600). Experimental: doctor is off by default, no real model has been tried. ROADMAP M5's first item, building
   on ADR-005 (local by default), ADR-034, ADR-040 and ADR-041 (the account, `torq agent run`).
 - **Context:** M5 starts with doctor mode: "why is my wifi flaky?" — read logs, hardware and the
@@ -1381,7 +1479,7 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
   a program is stopped at its byte cap and its timeout, a child of it with it; at most 8 calls a
   round; a model that keeps calling must answer; curl's `-q` first and its `--proto`; endpoints
   with a user, query, fragment or backslash, or another host for plain http, refused.
-  `tests/doctor.nix` (check `doctor`; written, not yet run): `torq doctor` as a person, against a
+  `tests/doctor.nix` (check `doctor`; passed in the full check of 2026-11-14): `torq doctor` as a person, against a
   fake endpoint, with a hostile journal line and the journal turned on — as the agent, in
   `systemd-journal` and no other group; the writing call refused; the answer clean and headed as
   tainted; the record of the agent's naming each tainting tool it called; the ledger unchanged (a
@@ -1400,7 +1498,7 @@ Short ADRs. Newest at the bottom. Format: context → decision → consequences.
   question; a failed report ends the session unseen; `propose_change` only in propose mode, words
   never a command; what a proposal became told from the broker's record, never torqcli's), torqcli (what `request system apply` says and when it confirms; the session id
   passed only if it is one; trust in the alarms). `tests/agent-proposals.nix` (check
-  `agent-proposals`; written, not yet run) checks each of them on a machine, the real doctor's report
+  `agent-proposals`; passed in the full check of 2026-11-14) checks each of them on a machine, the real doctor's report
   included.
 - **Not:** an agent service; MCP (the tools are in-process; serving them over MCP, for tools such as
   Claude Code run as the agent, is a later step); a default model; the desktop's dialog (M4). `torq.ai` (the stub) is gone: `torq.agent.doctor` and
@@ -1581,7 +1679,8 @@ more client. COSMIC has a polkit agent in its shell (`cosmic-osd`) and goes thro
   version nixpkgs pins, and a COSMIC upgrade is a TorqOS release's change, tested like one.
 - **Not:** a second desktop, now; TorqOS Settings as a privileged program or a D-Bus service; replacing
   COSMIC Settings (it stays for what is the person's); a password entered in a window TorqOS draws.
-- **Amended (2026-11-09, the owner): COSMIC from nixos-unstable, not the release's nixpkgs.** On the
+- **Amended (2026-11-09, the owner): COSMIC from nixos-unstable, not the release's nixpkgs — superseded in
+  part on 2026-12-12 by the last amendment of this ADR (one nixpkgs, unstable).** On the
   laptop the release's COSMIC (1.2.0, NixOS 26.05) was nine releases behind COSMIC's own (1.11.0, two
   weeks apart each) and behind Pop!_OS, which the owner compared it with (transparency first). A NixOS
   release keeps its COSMIC for six months; COSMIC is young and moves fast. So:
@@ -1601,6 +1700,26 @@ more client. COSMIC has a polkit agent in its shell (`cosmic-osd`) and goes thro
     (it installs setuid pkexec with polkit always): declared for 26.05 only, as what it does, `false`
     refused.
   - When the release's nixpkgs carries a COSMIC as new as unstable's, the second input may go again.
+- **Amended (2026-12-12, the owner): TorqOS follows nixos-unstable; one nixpkgs for everything.** The owner's
+  decision: TorqOS tracks nixpkgs' unstable branch at its most recent revision (`flake.nix`, `nixpkgs.url`), not a
+  NixOS release. The second input above goes, and everything that existed only to carry it: `modules/desktop.nix`'s
+  overlay of COSMIC's packages and `hardware.graphics.package = mesa` (both are `pkgs`'s now), the
+  `torq.desktop.cosmicNixpkgs` option, the two NixOS modules carried in `modules/cosmic/` (NixOS's own are the
+  current ones), `checks.cosmic-modules`, and `scripts/bump-cosmic`. TorqOS Settings is built against `pkgs`. At
+  this switch: COSMIC 1.12.0, Mesa 26.3.2, the kernel 6.18.67 (still the LTS line ADR-046 pins), rustc 1.99.1.
+  - **What it means:** a bump now arrives every week, so a breakage lands at the next bump instead of at the next
+    release: a renamed or removed NixOS option, a kernel's or systemd's change, a Rust crate a new rustc refuses,
+    a cargo vendor hash, a pinned source. `.github/workflows/bump.yml` moves `nixpkgs` and its pull request's tests
+    are the gate; each machine takes a bump only through its own configuration, so it is ledgered and reversible
+    like any change. A release no longer moves TorqOS to a new nixpkgs: unstable has no release to move to. The
+    cost, and what is not caught by a test, is KNOWN-GAPS 6zzze.
+  - **The kernel a machine boots is the module-verification image.** nixpkgs' kernel now sets `CONFIG_MODULE_SIG`
+    and signs its modules, and lockdown (`lockdown=integrity`, ADR's security defaults) refuses an unsigned one;
+    the plain image's keyring trusts no module certificate, so a machine's initrd could not load its disk's driver
+    (`modules/security.nix`, built and booted in `checks.strict` and `checks.boot`). The booted kernel is the same
+    build relinked with its module certificates inserted, not a compile; its module tree is the plain build's.
+  - `system.stateVersion` stays `26.05`: it names the defaults a machine's configuration was written against, not
+    the channel it follows.
 - **Amended (2026-11-09, the owner chose it over a tree): the configuration is areas and cards.** What is set, by area (Network, Services, …) on plain cards with switches and values in place, names read as words (`app::label`); "Add a setting" reaches everything NixOS has through the side panel. No raw tree.
 - **Amended (2026-11-09, the owner: "the app needs 1:1 for the CLI, within reason"): TorqOS Settings runs torqcli's own sessions.** Most of torqcli's work is in torqcli, not the broker (the tree, the candidate, compare), so a window that only spoke to the socket would have to write it again. `cli/` is a library as well as a program; `torq::app::Console` holds real `Session`s on worker threads, with the person's saved candidate, so the window, the terminal's shell and `torqcli --candidate -c` edit one draft (a change by one is seen by the next command of the others; a write over another's is refused, as between two shells). Every button is a command line; `everything_the_pages_offer_is_a_command` reads each through the grammar. The Commands page is the grammar's own (`?` and Tab, as choices), so what torqcli gains the window has. What asks a person (y/N, a password, their editor: `app::needs_terminal`) goes to COSMIC's terminal, on `torqcli --candidate -c` where it concerns the draft; a password is never typed in a window TorqOS draws. Confirming a commit uses a private candidate, always: `commit` of an empty one is what confirms, and a draft must not be swept in with it. Point 5's polkit dialog, point 3's patch of COSMIC Settings and point 4's "save my desktop" remain to build.
 
@@ -1901,6 +2020,7 @@ A server's person reads torqcli's output; a desktop's person looks at the screen
 - **Amended (2026-11-09, the owner: "I dont think we should be requiring a reboot of a system without a true very pure need"): a restart is only asked for when nothing else can do.** The first version asked for one whenever the kernel, boot image, modules, firmware or driver differed from boot, and on the laptop every commit that changed the initrd (a host name) said so. Now: a new boot image, firmware or modules are not news; a new kernel is a sentence for the next start, not a badge or a request; COSMIC's compositor or session, or the graphics driver, asks for a log-out; only the desktop turned on from a machine booted without it asks for a restart. Nothing logs a person out unasked: a new login closes every open application, as a restart would.
 - **Amended (2026-11-09, the owner): what can be started again is, without a new login.** After a switch the applet ends the parts of COSMIC whose programs changed (`app::stale_parts`, `restart_parts`); COSMIC's session starts each again, new from the system's path, and open windows stay. Only the compositor and the session are the login; the greeter holds the lock screen and is left alone.
 - **As built (2026-11-09):** the badge is drawn from the mark in the panel's own text colour (a symbolic icon has one colour, and the badge is the news). The menu is refreshed by a file come and gone in `~/.local/share/applications`, which COSMIC's app library watches recursively; the system's own folder is replaced whole by a switch, so a watch on it sees nothing. The panel reads its default configuration whole or not at all (no `entries`: its compiled-in default, written to the person's config), so the package ships COSMIC's own `data/default_schema` from the pinned `cosmic-panel`, with the applet inserted, and its build stops if that list no longer reads as expected. The system a session started on is kept per login (`XDG_SESSION_ID`): the runtime directory outlives a logout while an SSH session is open. COSMIC's first-run wizard is left out: TorqOS has its own setup, and the wizard sets what the configuration owns.
+- **Amended (2026-11-10, ADR-051 4, settled by the owner): a second applet in the default panel.** The person's agent, `org.torqos.Agent` (`torq-agent-applet`), right after TorqOS's own: the same edit of `plugins_wings`, its build stopping unless the list then reads `"org.torqos.Applet", "org.torqos.Agent", "com.system76.CosmicAppletInputSources"`. The SSH tunnels applet stays out of it (ADR-050, settled 2).
 - **Not:** restarting or logging out on the person's behalf; a second status daemon (the applet asks the broker
   as torqcli does); the applet as a way to change the system (it confirms, opens TorqOS Settings, or asks the
   session to log out or restart).
@@ -1998,7 +2118,831 @@ off many times a day.
   a VPN; setting up a browser's proxy (the person's own, in their profile); accepting a host key from the
   applet.
 
+## ADR-051 — The machine's agent: TorqOS's own, in every part of the desktop, the screen by grant
+
+**Amended 2026-11-16: removed in phase 2 of ADR-055.** TorqOS's own agent as the harness (9, and "the machine's
+agent: TorqOS's own" of the title), the resident agent's second account `torq-resident-<person>` (3, as amended
+2026-11-11), the broker's resident rule and what a model must be for a session to start untainted (step 5 and its
+reviews), and a person's trust applying their agent's proposals (3) are gone: the machine's agent is the person's
+coding tool (ADR-055), it has one account, every session of it is one whose reading the broker cannot see, and
+every proposal waits for its person. What stands: one agent account per person and what it may propose (3); its
+service on its socket, now the bridge (ADR-055 3); the applet, the window, the entry points and Decline (4);
+coding tools installed for the agents and `torq-mcp` (5, 7); the screen by grant, not built (6); leave for the
+agent to use a secret (as amended 2026-11-13, with ADR-052 4). What follows is the record of what was decided
+and built then.
+
+**Status:** accepted, 2026-11-10, to be built (the owner: "rethink the applets and integration with agents, think
+omarchy … a default agent for the machine … allows users to set up claude, openai or opencode … the system has
+a full-on agent that has its own account and is there to help the users for anything … watch the screen for new
+app bugs or capture screens with permission … I want better than Omarchy"; and, on Hermes and OpenClaw: "I
+thought doing a built in Agent IS hermes and IS openclaw but safer … if someone wants them fine but we don't
+bundle them"). Amends ADR-041 1 (an agent account per person) and ADR-042 1 (a resident agent); builds on
+ADR-005, ADR-034 (scenarios b and c), ADR-035, ADR-041 5, ADR-042 3–7, ADR-045 6 and ADR-049.
+**Context:** What exists is the agent's *substrate*, reached from a terminal: the account `torq-agent` (ADR-041),
+`torq doctor` and `torq agent propose` (one question, one process, ADR-042), `torq agent run -- claude` for a tool
+of the person's choosing, the broker's allow-list, taint and session trust. On the desktop none of it shows: no
+default agent, no way to choose its model or sign in, no place in the panel or in TorqOS Settings to ask, no way
+to see the screen. Two kinds of program are called "agents" elsewhere. *Personal assistants* (Hermes, OpenClaw)
+are resident, keep memory and skills, and answer from anywhere, chat apps included. *Coding tools* (Claude Code,
+Codex, opencode) work in a terminal on a project. Both are a model (Claude, GPT, a local one) inside a program
+that runs the model's tool calls — what this ADR calls the *harness*. Omarchy (manual, `manual/17-ai.md`, 2026-11)
+shows what a desktop's agent can feel like: a default agent picked in its menu, a key and a terminal alias, a
+panel item with subscription limits, crash notifications handed to the agent, one system skill linked into every
+tool. **But every Omarchy agent runs as the person, in its "don't-stop-to-ask" mode, with the person's whole
+home, keys, browser sessions and sudo**; nothing it does is recorded or undone but by hand. TorqOS can match the
+convenience because it already has what cannot be added afterwards: an agent that is an account the kernel
+vouches for, that only proposes, every change ledgered and undone in one command.
+- **Decision:**
+  1. **TorqOS's own agent is the machine's agent — the personal assistant, made safe.** It is what Hermes and
+     OpenClaw are (resident, with memory, there for anything) built on TorqOS's gate. Hermes and OpenClaw are not
+     bundled, offered or packaged by TorqOS; a person may install them as any other software, as themselves or
+     under `torq agent run`, and TorqOS treats them as any program run as the agent (always tainted, 6).
+  2. **Its brain is the owner's choice.** TorqOS Settings gains an **Agent** page (and setup a step, skippable):
+     the model — local (llama-server, ADR-042 3–4; the default, ADR-005), Claude (an Anthropic API key; never a
+     Claude subscription's login: Anthropic allows that only in Claude Code and Claude.ai, 2026-02), OpenAI, or any
+     OpenAI-compatible endpoint — and its key. A Claude subscriber uses the subscription through Claude Code (5),
+     signed in by the person in their own browser. It is a tree setting
+     (`torq agent model`, `endpoint`), so it is ledgered, reverted and carried to a rebuilt machine like any other;
+     the key or token is a file outside the repository in the agent's home (ADR-042 3). A remote model is marked
+     REMOTE wherever the agent shows (3), and choosing one is a ledgered change.
+  3. **One account per person, resident.** Each person who sets the agent up gets their own agent account,
+     `torq-agent-<name>` (amends ADR-041 1: on a one-person laptop that is one account, as before), each with
+     ADR-041's properties (no password, no login, no groups, its home its own) and the broker's allow-list naming
+     only that person's folder for user tier. Its service, `torq-agent@<name>.service`, runs in the launcher's
+     sandbox (ADR-041 5: every home hidden, its own /tmp, no privilege), holds that person's conversation and
+     memory, and runs one process per task with its own record (amends ADR-042 1: resident, so it is there between
+     questions, can be interrupted, and answers a crash). One person never reaches another's agent: the socket
+     takes the person's uid (`SO_PEERCRED`) and answers only for their own.
+  4. **The agent in every part of the desktop, through one client.** A person's program, `torq-agent-ui` (a
+     libcosmic window and a panel applet, `org.torqos.Agent`, **in the default panel next to TorqOS's** —
+     settled by the owner), talks to their agent's service. Everything below opens it with a question and its
+     context:
+     - **the panel**: idle, working, waiting for you; the model (REMOTE marked); proposals it made, with
+       **Review** (TorqOS Settings, ADR-049 3); a live screen grant (6) with **Stop**; **Stop** for a task;
+     - **a key**, `Super`+`Shift`+`A` (as built; first written `Super`+`A`, which the owner kept for COSMIC's App
+       Library; COSMIC's shortcuts; the person may change it), and the launcher: type a question;
+     - **TorqOS Settings**: **Ask the agent** on an alarm, a failed commit, a setting's page, a draft;
+     - **the other applets**: TorqOS's (an alarm), SSH tunnels' (a tunnel that will not come up);
+     - **crashes**: a program that dumps core (systemd-coredump) gives a notification, **Ask the agent about this
+       crash**; the agent gets the crash's summary (program, signal, backtrace) only when the person says so,
+       and that session is tainted;
+     - **the terminal**: `ask "<question>"`.
+     What the agent says is shown as its text, cleaned as the doctor's answer is (ADR-042 5); what it proposes is
+     shown as the broker's diff, never as its description.
+  5. **Coding tools, the person's choice, run as their agent.** The Agent page offers Claude Code, Codex and
+     opencode, installed when chosen (a tree setting, `torq agent tools`, the owner's commit; Claude Code is
+     unfree in nixpkgs, so it needs `torq unfree` first, said plainly — ADR-039: nothing unfree in an image).
+     Started from the agent's window, a key or the terminal, a tool runs as the person's agent account through
+     `torq agent run` (ADR-041 5), in a folder the person shares: the Omarchy way of talking to a coding tool, but
+     its shell writes only its own home and the shared folder, and what it changes in the system it can only
+     propose. Its own "skip permissions" mode is allowed for that reason: there is nothing it can apply. TorqOS's
+     agent may suggest a job for the person's tool, which the person starts (never run on a subscription in the
+     background on their behalf: Anthropic forbids routing requests on a subscriber's behalf). A tool never becomes the machine's agent: the
+     resident agent alone holds screen grants, the crash hook and the panel, and is the one whose reads the
+     broker sees.
+  6. **The screen, by grant, through the person's own session.** No agent account can reach the person's
+     Wayland session or session bus, and none is given a way. The screen is reached through COSMIC's portal
+     (ADR-045 6) by the *person's* `torq-agent-ui`, which alone holds the grant and hands their agent what it
+     allows:
+     - **a capture**: one screenshot (a window or the screen, picked in the portal's dialog), for one question;
+     - **watching**: a window or the screen for a time the person sets (at most 60 minutes, as session trust),
+       frames at a low rate, only while the grant lives; a recording mark in the panel the whole time and
+       **Stop** beside it; the grant, its start, end and what it covered ledgered (`screen_granted`, as
+       `trust_granted`);
+     - **"watch this app for bugs"**: watching one window; the agent says what it sees (an error dialog, a frozen
+       window, a crash); never the whole screen unasked, never a window it was not given.
+     **Frames go to the model the owner chose, local or remote** (settled by the owner: a remote model, once
+     chosen, may see what is granted, without a second question per grant). So with a remote model the grant's
+     dialog, and the recording mark while it lasts, say REMOTE: what is watched leaves the machine. Every session
+     that sees the screen is tainted: a screen is text anyone can put there. Input (moving the pointer, typing)
+     is not in this ADR: the portal's RemoteDesktop first, its own decision after.
+  7. **TorqOS's tools, for its agent and every coding tool, enforced where they cannot reach.** `torq-mcp`, an
+     MCP server run as the agent, offers the doctor's read-only tools, `propose_change`, and `screen_capture` /
+     `screen_watch` (which ask `torq-agent-ui`, which asks the person). A TorqOS skill (how to use torqcli and the
+     tree, as Omarchy's skill does for its menus) is linked into each coding tool's config in the agent's home.
+     Skill and config are advice the agent could rewrite; the limits are not in them: they are the broker's
+     allow-list, the person's approval and `torq-agent-ui`'s grant. A coding tool's own reads (the web, files it
+     fetched) are not seen by the broker, so **its proposals are always tainted** (KNOWN-GAPS 6zq): never applied
+     under session trust, each asked one by one. TorqOS's agent keeps the untainted path.
+  8. **"Help with anything" means the person's things only when shared.** The agent's home is its own; a
+     person's folder is reached only when they share it (ADR-041 5, `torq agent share <dir>`, listed on the Agent
+     page and ended there). Building an application (ADR-034 b) is a shared folder plus a user-tier install. The
+     agent never gets the person's browser, keyring, mail or SSH keys; a task that needs one is handed back as a
+     step for the person.
+  9. **TorqOS is the harness** (the owner, 2026-11-10: "I want TorqOS to BE a harness … AI first-class features
+     with subagents, UIs … those can come after the initial setup"). The resident agent is not a model behind a
+     chat box: it is TorqOS's own harness, the program that runs the model, offers it tools, keeps its memory and
+     context, starts its subagents and shows all of it — grown from `torq-doctor` (`agent/`, ADR-042). That is
+     what makes TorqOS's limits real rather than advice: TorqOS chooses which tools exist and checks every call
+     (ADR-042 5), the broker sees every read (so taint is known, not guessed, and session trust can apply), a
+     subagent is a process with its own record and limits, and the UI shows exactly what each did. What stays
+     true as it grows: the code that reads the model's output has no way to apply anything (ADR-042 2, the
+     broker's allow-list and the person's approval are the only way in); every tool is in a closed, typed set
+     with its tier (AI-LAYER.md: observe, user, system, forbidden), and a tool added later taints unless it is
+     said not to; it runs unprivileged as the person's agent account. Built in phases, each its own ADR before
+     it is built:
+     - **Phase 1, the initial setup (this ADR):** the account per person, the resident service, the Agent page,
+       the model and its key, the applet and window, the entry points of 4, `torq-mcp`, Claude Code as a tool,
+       the screen grant — with the tools that exist (the doctor's, `propose_change`) and the few that make it
+       useful at once: its memory (notes in its own home, shown and erasable on the Agent page), the shared
+       folders' files (8), `screen_capture` / `screen_watch` (6), and torqcli's whole `show` tree.
+     - **Phase 2, the tool catalogue:** the rest of what a person asks a machine for — packages and apps (search,
+       propose; ADR-037), settings explained and proposed, files in shared folders written, the web read (always
+       tainting), a workbench (a shell in its own sandbox, for builds and tests: ADR-034 b), reminders and
+       scheduled tasks of its own, notifications to the person; outside MCP servers the owner adds, each a
+       pinned tree setting whose tools are tiered like TorqOS's.
+     - **Phase 3, subagents and their UIs:** a task split into subagents, each its own process and session at
+       the broker (its taint its own; a parent that reads a tainted child's answer is tainted), each with the
+       tools the parent gives it and no more; a window that shows them working (what each read, called,
+       proposed, how long), stops one or all, and keeps the record.
+- **Settled by the owner (2026-11-10):** TorqOS is the harness, in phases (9); one agent account per person (3); the agent's applet in the default
+  panel (4); TorqOS's agent and Claude Code first, then Codex and opencode (5); screen frames to whichever model
+  is chosen, remote included, once chosen (6); Hermes and OpenClaw not bundled (1). `Super`+`A` as the key unless
+  the owner says otherwise.
+- **Better than Omarchy, point by point:** the agent is not the person (its own account, every home hidden); it
+  proposes, the person approves, the ledger records, one command undoes; its credentials are its own; what it
+  read is known and shown (taint); the screen is a grant with a visible mark and an end; a crash is offered, not
+  sent; one agent serves the panel, the key, the launcher, Settings, the applets and the terminal; a coding tool
+  is run safe rather than trusted; each person's agent is theirs alone; the model is local unless the owner says
+  otherwise.
+- **Consequences:** New: per-person agent accounts and `torq-agent@.service` with its socket; `torq-agent-ui`
+  (window and applet; a crate of `settings/` or its own); `torq-mcp`; the Agent page; `torq agent model|endpoint|
+  tools|share` in the tree (CLI-DESIGN.md); the coredump hook; the portal client and the broker's `screen_granted`
+  entries. The broker's allow-list (ADR-041 2) and session records (ADR-042 6) take the agent account per person.
+  KNOWN-GAPS 6zg (a service as the agent blocks `torq agent run --share`) is solved first: the service is the
+  share's host, or shares move to it. Build order: the account per person and the service; the applet, window
+  and Agent page with the local model and Claude; the entry points of 4; `torq-mcp` and Claude Code (5); the
+  screen (6); Codex and opencode. VM tests, each failing if its claim broke: an agent account cannot open the
+  person's Wayland socket or session bus; one person's agent cannot be reached by another; a screenshot reaches
+  the agent only after the portal's grant, and none after **Stop** or the time; a coding tool's proposal is
+  tainted; a crash reaches the agent only after the person's yes.
+- **Not:** an agent that runs as the person, or with the person's sudo; Hermes or OpenClaw bundled; a coding
+  tool as the machine's agent; anything applied because a tool auto-approved it; the agent's screen or input
+  without the person's portal grant; a continuous recording; a network port for the agent; skills installed by
+  the agent; credentials in the person's home; Omarchy's menus copied (its ideas are taken, not its look).
+- **As built (step 1, 2026-11-10, `work/agents`; decision 3's accounts, not yet its service):** `torq.agent.people`
+  (the owner by default) makes, for each person P, a static system user `torq-agent-P` in its own group, home
+  `/var/lib/torq-agent-P` (0700), password `!`, nologin, no other group; asserted: P is a normal user, the name fits
+  31 characters (NixOS's limit for the group; Linux's is 32), P does not itself begin with `torq-agent`, no one twice. The single `torq-agent` is gone;
+  `torq.agent.mayPropose.users` is removed (`mkRemovedOptionModule`, not renamed: its list meant whose packages the
+  one agent proposed, and the same list under `people` would silently mean who gets an agent). broker.json's
+  `agent.agents` maps each agent account to its person; `socket::caller` makes an account an agent
+  (`agent_for: Some(P)`) only if the map names it and its uid is outside `PEOPLE_UIDS`, and the gate is as before.
+  The socket adds `--agent <account>` (never taken from a caller) to an agent's `propose`, `session-start` and
+  `session-taint`; the broker judges the proposal as that account's (`agent::refusal`: packages only in
+  `users/P/packages.json`, settings by the machine's `mayPropose.settings`), records `data.agent` and
+  `data.agent_for`, and judges it again at apply by the map as it is then (a proposal of the old account is no
+  longer applicable). Session records carry their agent (`Record.agent`, empty for a record from before,
+  which the next session started removes); another agent cannot report into one or cite it. Trust from P
+  applies a proposal only if the map, at the apply, says its agent serves P, and the ledger says the agent
+  account itself sent it over the socket (`via: socket`, its caller that account — not root's `torq-broker
+  propose --agent …`). Waiting proposals, ledgered refusals and sessions (started an hour, kept) are counted per
+  agent. A backup restore into any account the map names, any folder named `torq-agent…`, or any folder no
+  account owns is refused. `commit at`'s approver check (at.rs) reads the map too. `torq agent run`
+  (modules/agent-run.sh) runs the agent of the person sudo says ran it: `SUDO_UID` → that uid's account P →
+  `torq-agent-P`, named P's in broker.json, a system uid, home `/var/lib/torq-agent-P`. What guarantees
+  `SUDO_UID` is sudo, not the kernel: sudo takes a caller's `SUDO_UID=…` as given where their rule has SETENV
+  (tried in a VM), so the module asserts no rule for the launcher has it, adds `env_reset` for it, and the
+  test checks sudo refuses bob's `sudo SUDO_UID=<alice's> …`; `/proc/self/loginuid` was tried and is unset
+  after su or runuser from a root shell, and the first person's after `su - <another>` (KNOWN-GAPS 6zzk).
+  torqcli refuses first, plainly, a person with no agent account; its "am I an agent" (`is_agent`, the
+  name's prefix: convenience, the broker decides) also decides `torq break-glass`'s refusal and whether
+  `torq doctor` runs the doctor directly. Also: `torq.agent.agents`, an internal read-only option, is the map
+  both modules read; `torq.agent.doctor.journal` puts every agent account in `systemd-journal`; one
+  `apiKeyFile` serves every agent; the module asserts no normal user's name begins `torq-agent`. Tests:
+  broker units (caller identification, another person's folder, trust and sessions across agents, trust only
+  from the socket, the map at apply, per-agent limits), `checks.agent-assertions` (each Nix assertion fails
+  evaluation with its message) and `tests/agents-per-person.nix` (alice, bob, carol's look-alike account,
+  dave with none). Not in this step: the resident service, a non-administrator's `torq agent run` (the sudo
+  rule stays `wheel`'s), a model key per person (KNOWN-GAPS 6zzk).
+- **As built (step 2, 2026-11-10, `work/agents`; decision 3's service, 4's terminal entry point; amends ADR-042 1):**
+  for each person P in `torq.agent.people`, where doctor mode is on (`torq.agent.service.enable`, on by default;
+  not tied to the desktop: `torq ask` works on a server), `torq-agent@P.socket` listens on
+  `/run/torq-agent/P.sock` (P's, 0600, in a directory root owns) and starts `torq-agent@P.service` the first
+  time P asks. It runs `torq-agent-service P` (agent/, a second program beside `torq-doctor`) as `torq-agent-P`:
+  the launcher's sandbox (ProtectHome, PrivateTmp — the homes, /root and the people's runtime directories out
+  of reach — NoNewPrivileges, no capabilities, its home its own) and systemd's hardening besides
+  (ProtectSystem=strict with its home and its memory writable, ProtectProc=invisible, the kernel's tunables,
+  modules, logs and clock, the control groups, RestrictNamespaces, LockPersonality, MemoryDenyWriteExecute,
+  SystemCallFilter=@system-service, RestrictAddressFamilies AF_UNIX AF_INET AF_INET6 and AF_NETLINK — the
+  doctor's `ip` and `iw` need netlink; not PrivateUsers, under which SO_PEERCRED names every caller nobody):
+  `systemd-analyze security` 1.8. It takes the listening socket as its standard input, and answers a
+  connection only if the kernel (SO_PEERCRED) says it is P — root, or another person through a socket P made
+  world-writable, is told "this is P's agent: it answers P alone". The protocol is torq-wire's `agent`
+  (newline-delimited JSON, an unknown kind or field refused): requests `ask {text, context?}`, `stop`,
+  `status`, `forget`; events `say {text}`, `called {tool}`, `proposed {seq}`, `tainted {why}`, `error {text}`,
+  `done {exit}` (every ask ends with it: the task's exit code, or 1 if refused), `status {running}`,
+  `forgotten`. One task at a time: each `ask` runs TorqOS's harness, `torq-doctor --propose --task`, as its own
+  process group, as the agent, its own session at the broker and record, handed a `Task` on its input (the
+  question, the conversation's recent turns, what was attached); the harness writes its events (each tool
+  called; each taint, after the broker is told; each proposal the broker's record names; the answer, cleaned
+  and headed as a tainted session's is), which the service relays cleaned again and checked (a task cannot say
+  `done`). What is attached taints the session (source `attached`), reported to the broker before the model
+  reads it. **Memory** (decision 9, phase 1): the last 8 turns, each question and answer cut to 2 000
+  characters, one file in the service's StateDirectory `/var/lib/torq-agent-memory/P` (the agent's, 0700) — not
+  the agent's home, which every program run as the agent can write; the launcher hides the directory from
+  `torq agent run`'s programs; an answer is kept only from a session that read nothing untrusted, so memory
+  never carries a taint into a later session; a file over 256 KiB, or reached through a link, is no memory;
+  `forget` (`torq ask --forget`) erases it. `stop` (and a client gone) kills the task's process group, then
+  whatever of it is left in the unit's own control group (a tool's program has a group of its own; below) — never a
+  process elsewhere. **`torq ask "<question>"`** (torqcli; like `torq doctor`, an entry before the grammar)
+  connects to the caller's own socket, streams the answer to standard output with `Proposed #n` for each
+  proposal, the steps to standard error; on a terminal, Ctrl-C is read as a key and sends `stop`. A person with
+  no agent account, or on a machine without the service, is told so plainly. **Sharing beside it** (KNOWN-GAPS
+  6zg): `torq agent run --share` asks the launcher, as root (`torq-agent-run --hold-frozen`, under the same
+  sudo rule), to freeze `torq-agent@P.service` (systemd's freezer, checked `FreezerState=frozen`) and to refuse
+  if any process of the agent's runs outside that unit's control group (another `torq agent run`); it says
+  `frozen`, torqcli walks and sets the ACLs as the person, and the launcher thaws when its input ends — torqcli
+  done, failed or killed. The rejected alternative: a link-proof walk (openat with O_NOFOLLOW from the
+  directory's descriptor down, `fsetxattr` on each opened file) — it would make the walk itself safe against a
+  running agent, but setfacl has no such mode, so it means writing ACLs' xattr format in torqcli, more code
+  than freezing, and still leaves a session's programs running beside a share it did not ask for. Tests:
+  torq-wire (the bytes, unknown kinds and fields refused, what a task may say), agent (the service: SO_PEERCRED,
+  relay and cleaning, one at a time, stop of the whole group, a gone asker, memory's bounds and taint; the
+  harness: events in order, memory as messages, the attached text tainting first), torqcli (`torq ask`'s
+  arguments, how events are shown) and `tests/agent-service.nix`. Not in this step: the panel's window
+  (`torq-agent-ui`), the Agent page, `torq-mcp`, an idle exit, a key per person (KNOWN-GAPS 6zzl).
+  Also in this step, not said above: the share's "no agent process running" check moved from torqcli (its
+  `agent_running`, by /proc owners) into the root launcher, and torqcli's `agent_uid` became `has_agent` (the
+  plain refusal only); the launcher creates `/var/lib/torq-agent-memory` (root's, 0755) so there is always
+  something to hide; a client that leaves stops its task; `torq ask` reads Ctrl-C as a key; `status` answers
+  whether a task runs; the harness writes `error` on standard output too in task mode; the unit also has
+  PrivateIPC, RemoveIPC, KeyringMode=private, UMask=0077, ProtectHostname and RestrictRealtime; agent/package.nix
+  builds from a fileset with `../wire` (torq-wire), as torqcli's does. **Fixed from its review (2026-11-10):**
+  an agent process is told by the uids of its status (real, effective, saved, filesystem), not the owner of its
+  /proc entry (undumpable); nothing of a task outlives it — when the harness ends, by itself or by `stop`'s kill
+  of its group, every other process in the unit's `cgroup.procs` is killed until none is left (at most 5 s),
+  before the slot is free, so a tool in a session of its own and an undumpable process go too (not /proc,
+  which ProtectProc and undumpability hide; not a delegated sub-cgroup with `cgroup.kill`, which would give the
+  agent account write access to its cgroup tree and conflicts with ProtectControlGroups — read-only cgroup
+  files are what keep a process from leaving the unit); the relay reads in a thread of its own, so a leftover
+  holding the output cannot keep `done` from coming; a line too long is read to its end and dropped (the
+  harness also cuts its answer to 64 000 characters); every request ends with a last frame (`done` after any
+  refusal or error, `forget`'s included); the memory is read with the task slot held, and `forget` takes it;
+  a refused peer's drain has one 2 s deadline; `torq ask`'s second Ctrl-C, or none of its answer 5 s after the
+  first, restores the terminal and exits 130; a thaw that fails is tried three times, then the unit is stopped
+  (its socket starts it again), the first failure's exit code kept. The memory is the service's own programs'
+  (the service, the harness, its fixed tools — one uid, one unit), not the service process's alone (KNOWN-GAPS
+  6zzl).
+- **As built (step 3, 2026-11-10, `work/agents`; decision 4's applet and window, 2's Agent page):** **One client for
+  every UI**, `torq::agent::client::Client` in torqcli's library: `Client::mine()` names the socket by the caller's
+  own uid (its name from /etc/passwd, never a name it is given), refuses a person with no agent account or an
+  agent, and connects only if the socket is a socket owned by that uid (its directory is root's); `status`,
+  `stop`, `forget` and `ask`, the answer an iterator of events ending at `done`. Every call is bounded: the
+  connection is made non-blocking (a frozen service's full queue is retried until 15 s, then given up), a short
+  answer gets 15 s, an answer's events 660 s apart at most (the model's own request limit is 600 s). `torq ask`
+  now speaks through it (its Ctrl-C sends `stop` on a connection of its own). `status` also says how many turns
+  the conversation keeps (`status {running, turns}`; the memory is the service's, unreadable by the person).
+  `torq::agent::conversation` keeps what a window shows of each turn (question, answer, tools called, taint,
+  proposals, errors, how it ended; each text cleaned again, the answer at most 64 000 characters, 50 turns) and
+  `glance`, the panel's line and mark; `torq::agent::setup` reads /etc/torq/agent.json (the model, local, on
+  this machine, or REMOTE and its host; whether `apiKeyFile` is named — never the key) and whether the service
+  runs (asked of systemd, so a look never starts it). **The applet**, `torq-agent-applet` (`org.torqos.Agent`),
+  in the default panel right after TorqOS's (ADR-049, amended): a drawn speech bubble at symbolic size, quiet,
+  accent while a task runs (anyone's of the person's), warning when its own last question failed or the service
+  cannot be reached; its popup the state, the model, a question box (Enter asks), the last answer streamed
+  (scrollable, 4 000 characters; the window has it all), each proposal with **Review** (TorqOS Settings,
+  Proposals), **Stop**, **Open**. It asks the service only while systemd says it runs (as amended below); otherwise
+  systemd's word is enough. Programs it opens get the compositor's activation token (libcosmic's
+  `applet-token`), so an open window is raised. A person with no agent is told so, with **Agent settings**.
+  **The window**, `torq-agent-ui` ("TorqOS Agent" in the menu, `org.torqos.AgentWindow`), single-instance on the
+  session bus (libcosmic's `single-instance`: started again, it activates the one open and ends): the
+  conversation of this sitting, taint said in the warning colour, a REMOTE model too, **Ask**, **Stop**,
+  **Forget…** (asked first; this window's record goes with the memory), **Review**; `torq-agent-ui --check`
+  prints the state through the same client and exits 0 only if the person's own service answered. **The Agent
+  page** (`torq-settings agent`): the person's agent account, whether the service is here and how it stands,
+  the model and its endpoint (a user or password in the URL never shown), whether a key is configured (yes or
+  no; entering one is ADR-052's, said on the page), how many turns it remembers with **Forget…** (asked first,
+  `request system agent forget`, as amended below: the person's own memory, no system change), the window and Proposals. What changes the
+  system is `app::AGENT_SETTINGS`, tree lines into the draft — `set torq agent doctor enable true`,
+  `set torq agent doctor endpoint …`, `… model …`, `delete torq agent doctor endpoint`, `set torq agent model
+  url …`/`hash …`, `set torq agent people …` — committed from Your Changes (the broker, the ledger, the
+  person's approval); a new `How::Draft` runs a whole line in the draft, and `everything_the_pages_offer_is_a_command`
+  checks them all. Not reachable from the tree, so not on the page: the key's contents (a file outside the
+  repository). Tests: torqcli (the client against a fake service on a temporary socket: an answer streamed and
+  nothing after `done`, status/stop/forget, a silent service, one that ends early, another uid's socket refused
+  before anything is sent, no socket, nothing listening, a full queue; the conversation, its bounds and its
+  glance; the model's line), agent (status's turns), torq-wire (the bytes), and `tests/desktop-agent.nix`.
+  Mutation-checked: the socket's owner check (fails `only_ones_own_socket`), the read timeouts (fails
+  `a_silent_service_times_out`), the connect deadline (`a_frozen_service_is_given_up_on` never ends), an Agent
+  page line made ungrammatical (fails `everything_the_pages_offer_is_a_command`). Not in this step: the other
+  entry points of 4 (a key, the launcher, Ask the agent from Settings and the applets, crashes), a context
+  attached from the UIs, the conversation's content shown on the Agent page (the service says only how much),
+  key entry (ADR-052), the applet's and window's drawing and buttons beyond starting (not driven in the VM).
+  **Fixed from its review (2026-11-10):** the applet's taint line comes before the answer, out of its scroll, and
+  every proposal row (applet and window) is marked `(tainted)` where its session was; each row says what became
+  of it by the ledger (`conversation::fates`: waiting, applied, did not apply, or not the person's own agent's),
+  with **Review** only for one of their own agent's that waits. No look starts the service: the applet, the
+  window and the Agent page ask its status only while systemd says it runs (`systemctl` by absolute path,
+  killed after 5 s); asking a question, Forget and `--check` start it. The Agent page's Forget is a torqcli line,
+  `request system agent forget` (new, beside `request system agent trust`; the grammar checks it), and an open
+  window notices a Forget from elsewhere (the status names the conversation by a number that changes at every Forget, `conversation::forgotten`; an older agent that names none is told by its count shrinking) and stops showing that
+  conversation. The endpoint is shown as scheme, host and path only, and `torq.agent.doctor.endpoint` refuses
+  a query or fragment (an assertion, `checks.agent-assertions`). torqcli's `me()` is the uid's name in
+  /etc/passwd (not `id` on PATH) — an account only NSS knows (homed, LDAP) is not found, and TorqOS declares
+  every account (KNOWN-GAPS 6zzm); the desktop's programs start `torq-settings`, `torq-agent-ui`, `cosmic-osd`,
+  `xdg-open` and `flatpak` from `/run/current-system/sw/bin`. The applet and window look for the person's
+  agent again while they have none, so one added later is seen without restarting the panel. A short answer
+  (status, stop, forget) is read by one deadline however slowly it comes. The window lays out the last 8
+  answers in full and folds the earlier ones. The second window's hand-over is checked by the first saying it
+  was raised. The Agent page's people button says the first `set torq agent people` replaces the default
+  (the owner): name yourself too. **In the diff, not said above:** `torq::agent` exposes only `client`,
+  `conversation`, `setup` and `Event` (the rest of agent.rs is the crate's); `torq ask` now gives up on an
+  answer silent for 660 s (it had no limit), and its refusals are the client's words ("your agent did not
+  answer …", "… not yours to connect to"); the applet's and window's mark is drawn SVG, and both desktop entries
+  use TorqOS's `torqos` icon. Open: KNOWN-GAPS 6zzm.
+- **As built (step 1 on ADR-053's waiting count, 2026-11-10):** the cap on an agent's waiting proposals is both: each
+  agent account's own (`data.agent` is that account) and judged as ADR-053 (amended) has it — newest first, among
+  that agent's newest `AGENT_WAITING_LOOK` not yet applied, each counted only if it could still land, its list
+  judged as the agent that proposed it (`agent_check` by `data.agent`).
+- **Amended: Decline (the owner, 2026-11-10: "yes, add a decline button").** A person could not turn a waiting
+  proposal down; it waited until the agent's list was narrowed. Built in the broker and torqcli (the buttons in the
+  applet, window and Settings come after): `torq-broker decline <seq>` over the socket ledgers `declined` (who
+  declined; the proposal's seq), first cancelling a commit at scheduled for it (`apply_cancelled`, ledgered). After
+  it the proposal is never applied by any path — a person's apply, a commit confirmed, a commit at's schedule and its
+  run, session trust — all refuse it in `apply_locked` (and `schedule`); it no longer waits (the agent's cap frees
+  its slot; `show system proposals` drops it; its fate in the agent's turn is "declined"). Only a waiting proposal:
+  an applied one is reverted instead, a declined one is so already, a refused one never waited — each refused with
+  its reason. **Who may:** the person whose own folder the change wholly is, or whose agent proposed it (the
+  ledger's `agent_for`), without a password, as their own apply is; anyone else an administrator, with their
+  password; an agent never, nor a service. torqcli: `request system decline <n>` (shows it, asks). **Not:** an agent
+  withdrawing its own proposal. It may come later, as its own decision: a withdrawal changes nothing on the
+  machine and frees the agent's own slot, but it lets a program running as the agent remove from a person's view
+  what it proposed — the record stays in the ledger, yet what a person would have reviewed is gone from the list —
+  so it needs its own look at what a person is shown. Tested: broker units (each rule, each apply path, the cap
+  freed, the schedule cancelled) and `tests/agents-per-person.nix`.
+  **Its review (2026-11-10):** a decline cancels the commit at scheduled for that proposal *whoever scheduled it*
+  (an administrator, say), without cancel-scheduled's own gate: declining changes nothing on the machine, and the
+  decliner could have declined before it was scheduled, so it stays — tested with a decline by someone other than
+  the scheduler. A proposal whose apply **failed** is waiting, as ADR-008 always had it (a person may apply it
+  again): it counts against the agent's cap, `show system proposals` lists it, marked "its apply failed once", and
+  it may be declined; only `applied` and `declined` end a proposal. And the agent's count can no longer be
+  escaped by dying proposals (ones that cannot land, which ADR-053's window of `AGENT_WAITING_LOOK` judged and
+  that pushed live ones out of it): an agent has at most `AGENT_WAITING_LOOK` (100) proposals neither applied nor
+  declined, live or not — past that it is refused until a person declines the dead ones — so the window holds
+  every one. Within the per-agent count the list is judged by `data.agent`, which is the acting agent: the
+  count looks only at that agent's own proposals, so the two cannot differ there (at a person's apply, where there
+  is no acting agent, `data.agent` is the only one, and `an_agents_proposal_is_judged_at_apply_by_the_map…` holds it).
+- **As built (the Decline buttons, and step 4: decision 4's entry points, 2026-11-10, `work/agents`):** **Decline**
+  beside Review on TorqOS Settings' Proposals page (each waiting proposal, and the proposal's own page), in the
+  agent's applet popup and in its window (the person's own agent's waiting proposals): each runs
+  `app::decline_line`, `request system decline <n>`, as the pages run their lines (torqcli's session; torqcli
+  shows the proposal and asks first — the window in a dialog, the applet inline — and the broker says who may);
+  `everything_the_pages_offer_is_a_command` checks it; after it the row's fate, from the ledger, is "declined".
+  **Every entry point hands the window a question and what it is about the same way** (`torq::agent::handoff`):
+  a 0600 file of the person's in `$XDG_RUNTIME_DIR/torq-agent`, its path given as `torq-agent-ui --ask <file>`
+  (by absolute path), never the text on a command line others read in /proc; the window (single-instance: a
+  second start's `ask` action reaches the open one) takes only a regular file of the person's own, directly
+  there, not through a link, at most 64 KiB, once, and bounds it again: the question to 2 000 characters, what
+  is attached to 16 000. What is attached is shown above the box, marked untrusted, removable, and sent with the
+  person's next question only — the person asks; it taints that session (the service reports `attached`). As first
+  built the launcher asked at once; no longer (below): nothing is sent by itself. The entry points:
+  1. **The key**: Super+Shift+A runs `/run/current-system/sw/bin/torq-agent-ui` (the owner, 2026-11-10: Super+A
+     stays COSMIC's App Library; Super+Shift+A is bound to nothing in cosmic-comp 1.11.0's `data/keybindings.ron`,
+     the shortcuts' `defaults`). **Amended 2026-11-15:** it is a line in the system's `defaults` key
+     (`modules/desktop.nix` `shortcutDefaults`: cosmic-comp's own file with ours added, winning the profile's collision by
+     priority), not in a `custom` file as first built. cosmic-comp reads `defaults` and the person's `custom` and puts the
+     second over the first (cosmic-settings-config `shortcuts()`: one map `extend`ed by the other); COSMIC Settings writes
+     only `custom`. The earlier text said "cosmic-settings-daemon merges custom over defaults" and drew from it that a
+     system `custom` default would reach everyone; that merge is `defaults` against `custom`, not the system's `custom`
+     file against a person's: cosmic-config's `Config::get` reads the person's file *instead of* the system's for a key,
+     whole. So a person who had changed any shortcut never got Super+Shift+A (the owner's laptop). The panel's applet list
+     has no layer of this kind: see ADR-051 4's applets, `torq-desktop-defaults` (`cli/src/cosmic_defaults.rs`), KNOWN-GAPS
+     6zzt. The person changes the key in COSMIC Settings, which then writes their own `custom`.
+     It opens the window without a handoff (nothing to hand over).
+  2. **The launcher**: `torq-agent-launcher` (torqcli's crate; `torq::agent::launcher`), a pop-launcher plugin
+     in `/etc/pop-launcher/plugins/torq-agent/plugin.ron` (pop-launcher's system plugin directory; it runs
+     `bin.path` as written when absolute): `ask <question>` offers "Ask your agent: …"; choosing it opens the
+     window with the question in its box (as amended below: the person asks). No change to COSMIC.
+  3. **TorqOS Settings**: **Ask the agent** beside each alarm (Overview), under a failed command's words (what
+     ran and what it said), in a setting's side panel (its place, help and value) and on Your Changes (`show |
+     compare`) — `handoff::About`'s question with the thing attached.
+  4. **The other applets**: TorqOS's applet on an alarm; the SSH tunnels applet on a tunnel that is retrying or
+     stopped (its name, destination and last word).
+  5. **Crashes**: `torq-crash-watch`, the person's own user service (`graphical-session.target`), follows the
+     journal for systemd-coredump's entries as the person (`journalctl -f`, absolute path) and keeps only their
+     own (`COREDUMP_UID`; `torq::agent::crash`), and only for a person with an agent account. Each gives a
+     notification, **Ask the agent about this crash**, saying nothing of the crash's contents; only its click
+     reads `coredumpctl info <pid>` as the person (20 s at most) and opens the window with it attached. Its
+     signals are the notification daemon's own (the proxy follows the name's owner), so another program on the
+     session bus cannot click for the person.
+  6. **The terminal**: `ask <question>` is an alias in TorqOS's login shell (zsh `noglob torq ask`, so a `?` is
+     not a pattern; bash `torq ask`).
+  Tests: torqcli units (the handoff's bounds, file mode, once only, refused when elsewhere, someone else's, a
+  link or too large; each About's question and context; the launcher's search, activation and end; a crash
+  read only when it is the person's, its notification without its contents, its handoff bounded and
+  tainting); `everything_the_pages_offer_is_a_command` (`request system decline <n>`); `tests/desktop-agent.nix`
+  (`ask` in alice's login shell; the plugin where pop-launcher looks, answering a search; a deliberate SIGSEGV of
+  alice's offered by the watcher while nothing is handed to the window and the agent asks nothing; Super+Shift+A in
+  her session starting the window). Mutation-checked: the handoff's owner check and its no-link open, the crash
+  filter's uid. Not driven in a VM: the buttons themselves (Decline, each Ask the agent), a crash notification's
+  click, the plugin through pop-launcher (KNOWN-GAPS 6zzn).
+  **Fixed from its review (2026-11-10):** a crash counts only if journald's own fields say systemd-coredump logged
+  it — its unit (`systemd-coredump@….service`, from the sender's control group) in `system-systemd\x2dcoredump.slice`,
+  `_UID` the person's (systemd-coredump drops to the crashed process's owner before it logs: `_UID=0` would refuse
+  every real crash), `_TRANSPORT=journal` — since `COREDUMP_UID` and the rest are anyone's to write
+  (`logger --journald`); `coredumpctl info` then reads that entry by matches, since it takes no cursor (`COREDUMP_PID`, `COREDUMP_UID`,
+  `_SYSTEMD_UNIT` and `_BOOT_ID` together: a pid may be reused, and a unit's name can come again on another boot;
+  the second review of step 5 added the boot); the crash's question is fixed and the program's name only in
+  what is attached; the notification's body is escaped as markup; only its own action (`ask`, compared) asks — no
+  default action, so clicking the notification's body asks nothing; offers are bounded (one program's repeats
+  merged for 10 minutes, at most 3 open and 5 a minute, each expiring after 10 minutes). **Nothing is sent by
+  itself:** `ask_now` is gone — any of the person's programs can write a handoff, so the window only fills its
+  box, the launcher's question too, and the person asks; the question is one line of at most 200 characters (about the box's width), cut with "…", so what the person sends is what the box showed; whatever an entry point has more to say goes in what is attached, shown in full above the box (the second review of step 5: a 2 000-character question hid most of itself).
+  The handoff file is opened without blocking and its type checked on the descriptor (a FIFO is refused at
+  once). The window starts through `systemd-run --user --collect` (by absolute path, waited for): a unit of its
+  own with the user manager's environment (not the caller's), not in the crash watcher's or the launcher's control group, and no
+  zombie; `--service-type=exec`, so a window that cannot be started fails systemd-run and is said where the button
+  was pressed (the launcher only logs it); the compositor's activation token is set in the unit where the entry point has one (a crash
+  notification's click; not yet the applets' and Settings' buttons, nor the launcher: KNOWN-GAPS 6zzn) (the
+  second review of step 5);
+  every program the applets and Settings start is waited for: the window's systemd-run off the update path, for at
+  most 10 s; the others on a thread of their own, the tunnels applet's editor among them since the second review of
+  step 5, which found it was not. Decline is offered only on the person's
+  own agent's proposals (`Proposal.yours`: the ledger's `agent_for`), anyone else's being an administrator's, in
+  torqcli. A proposal whose apply failed (it waits again) says "its apply failed once — apply it again, or
+  decline it" on the Proposals page, in the applet and in the window. `torq ask` with no words (the alias
+  `ask` alone) reads one line from standard input, which no shell reads; otherwise the guide says to quote.
+  **In the diff, not said above:** each Decline in the applet and the window runs on a fresh torqcli session
+  (`Console::start()`), its own; the key opens the window with no handoff (nothing to attach); a setting's Ask
+  attaches its help as NixOS wrote it (the option's description), with its place and value. Open: KNOWN-GAPS 6zzn.
+- **Design (step 5: decisions 5 and 7, phase 1; written before it was built, 2026-11-10).**
+  1. **`torq-mcp`**, a third program of `agent/` beside `torq-doctor` and `torq-agent-service`: an MCP server on
+     MCP's stdio transport (JSON-RPC 2.0, one message a line), started by a coding tool, so run as the person's
+     agent account (under `torq agent run`). It answers `initialize`, `notifications/initialized`, `ping`,
+     `tools/list` and `tools/call`; any other request gets JSON-RPC's "method not found", a batch or a malformed
+     message "invalid request", a line past its bound is read to its end and refused; a notification is never
+     answered (JSON-RPC). Hand-written on serde_json, no MCP library. Its tools are the doctor's closed set
+     (`tools.rs`'s enum, not a copy: the read-only six, the journal only where `torq.agent.doctor.journal` lets
+     the agent read it, and `propose_change`), each listed with its tier (AI-LAYER.md: the six `observe`;
+     `propose_change` proposes — the change's own tier, user or system, is the broker's to judge, a person's to
+     apply); every result cleaned and cut as the doctor's (ADR-042 5) and marked untrusted data. torqcli's `show`
+     tree is `show_configuration` (`show configuration [<path>]`); the operational `show` commands are phase 2's.
+     No `screen_capture` / `screen_watch` (step 6). The agent crate gains a library (`src/lib.rs`) so the three
+     programs share `tools.rs` and the rest without a copy (and without dead code in any of them, ADR-020).
+  2. **A coding tool's proposals are tainted — and so is everything not TorqOS's resident agent** (decision 7;
+     KNOWN-GAPS 6zq's first item). Two layers. *torq-mcp's own:* it starts its session at the broker and
+     reports the source `coding-tool` before it reads a request; failing either, it serves nothing. That is
+     advice from a program the tool could do without: anything run as the agent (Claude Code itself) can open
+     the broker's socket. *The broker's, the guarantee:* a session starts untainted, and an agent's proposal is
+     judged by the session it cites, **only when the process at the other end of the socket is in the control
+     group of `torq-agent@P.service`**, P the person the calling agent account serves by the broker's map. The
+     broker (serve, as root) takes the peer's pidfd (`SO_PEERPIDFD`, fixed at connect), reads
+     `/proc/<pid>/cgroup` for that pid, then polls the pidfd: not exited, so the pid was still that process's
+     when it was read (a pid alone could be another's by then). Any other caller of an agent account — `torq
+     agent run`'s programs, Claude Code, torq-mcp, `torq doctor` and `torq agent propose` (they run through
+     `torq agent run`), root's `sudo -u torq-agent-P` — gets a session tainted from its start (source
+     `not-the-resident-agent`) and its proposals tainted whatever session they cite (else one could cite a
+     resident session's id, which the ledger shows). Why it holds: a unit's `cgroup.procs` is root's (no
+     `Delegate=`, `ProtectControlGroups`), so a same-uid process cannot move itself in, and no agent account has
+     a user manager to make units with; in the unit run only the service, the harness and its fixed tools;
+     `torq agent run`'s programs are in a process namespace of their own, so cannot name a process of the
+     service's (to trace it, signal it, write its memory). What they could still do is leave files for the
+     service's programs to read — its home was the agent's: a `~/.config/nix/nix.conf` whose `plugin-files`
+     torqcli's `nix` would load, a `~/.gitconfig`, torqcli's caches. So **the service's programs get a home of
+     their own**, `/var/lib/torq-agent-memory/P/home` (its state directory, which `torq agent run` already hides),
+     and the agent's home is made inaccessible to the unit. **Differs from the decisions as written:** decision 7
+     taints a coding tool's proposals; this taints every agent program's but the resident service's, so `torq
+     doctor` and `torq agent propose` lose session trust (their proposals wait for a person, said in the
+     guide); `torq ask` (decision 3's service) is the untainted path, which 7 already gives TorqOS's agent. The
+     service's home moves (step 2 had it the agent's). Rejected: the caller's executable (6zq: a parent can trace
+     the doctor); a broker socket only the service's mount namespace sees (a mount namespace is a weaker and
+     wider thing to keep closed than a control group); a pid without a pidfd (reused). Cost: one crate in the
+     broker, `nix` (its `socket` feature: `PeerPidfd`) — rustix 1.1 has no `SO_PEERPIDFD`, and `unsafe` is
+     forbidden (ADR-020); a kernel before 6.5 has no `SO_PEERPIDFD`, and then every agent session is tainted
+     (closed, not open).
+  3. **Claude Code as a tool** (decision 5): `torq agent tools` (`torq.agent.tools`, a list; `claude-code` the one
+     value in this step), the owner's commit. Refused at evaluation unless `torq unfree` allows `claude-code`
+     (all, or by name), saying so and the line that does (ADR-039: nothing unfree in an image). Chosen, it is
+     installed in each agent account's own profile (`users.users.torq-agent-P.packages`, so on no person's PATH),
+     the version dev mode pins (`modules/claude-code-manifest.json`), and `torq agent run` puts that profile on
+     the agent's PATH. Started as before, `torq agent run --share <folder> -- claude` (no short form: CLI-DESIGN's
+     `torq agent run` is already the way to run a tool as the agent), so it runs as `torq-agent-P`, its sign-in
+     (a subscription's login included) kept in the agent's home. **Who links TorqOS into it: the launcher, at
+     every start, as the agent** — after it drops to `torq-agent-P` and before the program, it runs
+     `torq-mcp --link`, so nothing is written into the agent's home as root and no link there is followed with
+     privilege: `~/.claude.json`'s `mcpServers.torqos` (stdio, `/run/current-system/sw/bin/torq-mcp`), the rest
+     of the file as it was (one it cannot read as JSON is left alone, and it says so); `~/.claude/skills/torqos`
+     a link to the system's skill (`/run/current-system/sw/share/torq/skills/torqos/SKILL.md`: torqcli and the
+     tree, proposing, what the agent may not do), made only where nothing is or TorqOS's link was. Advice, which
+     the tool may rewrite: the limits are the broker's. The Agent page says which tools are installed, the line
+     that chooses Claude Code (into the draft, as its other settings), and how to start it. **Not in this step:**
+     "Start Claude Code" from the agent's window (a folder to choose and a terminal to open: its own step), Codex
+     and opencode.
+- **As built (step 5, 2026-11-10, `work/agents`; decisions 5 and 7, as the design above, which differs from them
+  where it says):** **`torq-mcp`** (agent/src/mcp.rs, its program agent/src/mcp/main.rs): MCP's stdio transport,
+  hand-written on serde_json; `initialize` (the client's version where it is one of 2025-06-18, 2025-03-26,
+  2024-11-05, else the first; `tools` its one capability; once), `notifications/initialized`, `ping` (also before
+  `initialize`), `tools/list` and `tools/call` (both refused before `initialize`); any other request -32601, a
+  batch, a non-object, a wrong `jsonrpc`, an id not a string or whole number, a member JSON-RPC does not have
+  -32600, `params` not an object -32602, text not JSON or not UTF-8 -32700, a line past 1 MiB read to its end and
+  -32600 (the next is served); notifications and responses never answered. `tools/call` takes an offered tool by
+  its exact name (else -32602 "Unknown tool"), its arguments checked by the tool's own `plan`; a refusal or a
+  failure is the call's result with `isError`, cleaned. Each listed tool has its tier in its description,
+  `annotations.readOnlyHint` and `_meta["org.torqos/tier"]` (`Tool::tier`, new in tools.rs: `observe`, `propose`).
+  Before it reads a message it starts its session (`torqcli agent session start`) and reports `coding-tool`;
+  failing either it serves nothing. Each tool's first tainting read is reported after it runs and before a word
+  of it is returned (a failed report returns nothing of it); a proposal's result is the broker's record of the
+  session (`doctor::broker_said`) and says it waits for the person. The agent crate gained a library
+  (agent/src/lib.rs: `clean`, `doctor`, `link`, `machine`, `mcp`, `model`, `session`, `tools`) so its three
+  programs share one tool set; `Machine` (the doctor's way of running programs) moved to `machine.rs`.
+  **The broker's resident rule** (broker/src/socket.rs `resident_peer`, `in_resident`, `fdinfo_pid`; serve.rs;
+  session.rs): for an agent's `propose` and `session-start`, serve takes the peer's pidfd (`SO_PEERPIDFD`,
+  through `nix`'s `PeerPidfd`), requires `/proc/self/fdinfo/<fd>`'s `Pid:` to be SO_PEERCRED's pid, reads
+  `/proc/<pid>/cgroup` (exactly one `0::` line, exactly `/system.slice/system-torq\x2dagent.slice/
+  torq-agent@<person>.service`, the person the map says the agent serves) and then polls the pidfd (readable:
+  exited, refused); only then it adds `--resident` (refused from callers). `session::start` without it records
+  the session tainted by `not-the-resident-agent`; `session::judge` without it taints the proposal and adds that
+  source to what the entry carries, whatever session it cites. **The service's home**: `torq-agent-service`
+  makes `$STATE_DIRECTORY/home` (0700, refused if not a directory of its own) and gives it to the harness as
+  HOME and working directory; the unit's WorkingDirectory is its state directory, `InaccessiblePaths` the agent's
+  home, `ReadWritePaths` gone. **Claude Code**: `torq.agent.tools` (a list of `claude-code`), an assertion that
+  `torq.unfree` allows it, `users.users.torq-agent-P.packages` (only when allowed: nothing unfree is evaluated
+  otherwise) from `torq.agent.claudeCode` (internal: the pinned override; a test's stand-in), torq-agent's package
+  in systemPackages when a tool is chosen (for `/run/current-system/sw/bin/torq-mcp`), `/etc/torq/agent-tools.json`
+  and `/etc/torq/skills/torqos/SKILL.md` (modules/agent-skill.md); the launcher's PATH has
+  `/etc/profiles/per-user/torq-agent-P/bin`, and, where agent-tools.json names `claude-code`, it runs `torq-mcp
+  --link` with setpriv as the agent (`env -i`, HOME the agent's, inside the launcher's mount namespace with the
+  homes hidden) before the program, a failure said and not fatal. `--link` (agent/src/link.rs): `~/.claude.json`
+  read only if a plain file (O_NOFOLLOW, at most 16 MiB) of a JSON object whose `mcpServers` is an object, the
+  `torqos` entry `{type: stdio, command: /run/current-system/sw/bin/torq-mcp, args: [], env: {}}` set, written
+  (0600, a new file renamed over it) only if it changed; `~/.claude` and `~/.claude/skills` made 0700 if missing,
+  refused if not directories (no link followed); `torqos` linked to `/etc/torq/skills/torqos` where nothing is or
+  a link into /etc/torq or the store was, else left and said. **The Agent page** (settings/src/window.rs) has a
+  "Coding tools" section: Claude Code installed for the person's agent or not (`setup::tools_of`: chosen in
+  agent-tools.json and its program in the agent's profile), and its start line; `app::AGENT_SETTINGS` gained
+  `set torq unfree packages claude-code`, `set torq agent tools claude-code`, `delete torq agent tools`.
+  torqcli's apply warning says, for `not-the-resident-agent` or `coding-tool`, that the broker could not see what
+  the program read, and lists the other sources apart. Docs: the user guide's "Claude Code, as your agent" and
+  taint, AI-LAYER.md, CLI-DESIGN.md (`torq agent tools`). Tests: agent units (`mcp::tests`: the session first,
+  the handshake and every refusal, lines and the bound, the closed set with tiers, a call cleaned and reported
+  first, a proposal; `link::tests`: a new home, what was there kept, links and non-JSON left alone, the skill's
+  link; `tools`: tiers), broker units (`socket::tests::the_resident_agent_is_its_units_control_group`,
+  `the_peer_is_read_by_its_pidfd` — a live peer, another pid, a zombie, a reaped one —, `a_pidfds_pid`,
+  `resident_is_added_never_taken`; `tests/sessions.rs::only_the_resident_agent_is_untainted`), torqcli units (the
+  Agent page's tools, the warning), `checks.agent-assertions` (claude-code refused unallowed, not installed then;
+  allowed, in the agent's packages and not the system's), and VM tests: **`tests/agent-mcp.nix`** (new),
+  `agent-proposals`, `agents-per-person` and `agent-service` (trust applied only from the resident agent's
+  control group; the service's home, the agent's home out of the unit's reach), `doctor` (its broker record
+  starts `not-the-resident-agent`). Mutation-checked: the resident check in `judge` and in `start` (each fails
+  `only_the_resident_agent_is_untainted`), the pidfd poll (fails `the_peer_is_read_by_its_pidfd`), torq-mcp's
+  report before returning and its `coding-tool` report at start, the line bound. **Not in this step:** "Start
+  Claude Code" from the agent's window; Codex and opencode; the screen tools (step 6); the rest of torqcli's
+  `show` tree as tools (phase 2); a short form of `torq agent run … claude`. Run on 2026-11-10 (the laptop, one at
+  a time): the broker, agent, torqcli and torq-wire suites, `agent-assertions`, and the VM tests `agent-mcp`,
+  `agent-proposals`, `agents-per-person`, `agent-service` (systemd-analyze security still 1.8), `doctor`,
+  `agent-run`, `agent` and `desktop-agent` (which builds torq-settings), all green; not a whole `nix flake
+  check`. Open: KNOWN-GAPS 6zzo.
+  **Fixed from its review (2026-11-10):** *A model any account here could stand in for* (high): the design
+  believed a resident session whatever its model, and a local TCP model can be answered by any account while
+  its server runs (an impostor on `[::1]` beside `127.0.0.1`, which curl tries first). Now the **broker** judges
+  the model, from broker.json's new `model` (`torq.agent.doctor.modelEndpoint`, as agent.json names it), at each
+  resident session's start (`agent::model_taint`): `https` believed; `unix:` only if every directory above the
+  socket is root's and writable by no one else (the socket's own directory may be its service's, never a
+  person's or an agent's); anything else — plain `http`, only ever to this machine — taints it from its start
+  (`local-tcp-model`, `model-socket-open`, `model-unknown`). The harness reads its session's record at its
+  start and takes every source the broker holds there (`Session.held`): the answer is headed tainted, the
+  service does not remember it, and an event says it — the harness's word never cleaner than the broker's.
+  *A non-resident proposal listed as the resident's*: a session records whether the resident agent started
+  it (`Record.resident`), and only its own kind of caller may cite it (`judge` refuses the other). *The key
+  unreadable by the resident, readable by Claude Code*: `apiKeyFile` is now a file only root reads (asserted:
+  not the store, the config repo, an agent's or a person's home, /tmp), given to the unit by
+  `LoadCredential=model-key:…`; the service hands its path to each task (`TORQ_MODEL_KEY_FILE`), and **the
+  one-shot `torq doctor` and `torq agent propose` cannot use a keyed model** — they run as any program of the
+  agent's does, so they say so plainly and send the person to `torq ask` (decided here: routing them through
+  the resident service would give them its untainted standing, which they have not got). `torq agent run`
+  hides `/run/credentials` (an agent-uid process outside that sandbox still reads the unit's credential: systemd
+  makes it the unit user's, KNOWN-GAPS 6zzo). *`--link` outside the sandbox*: the launcher builds its sandbox once and runs both
+  `torq-mcp --link` and the program in it (the memory and the credentials hidden). *What the rule rests on*:
+  asserted in modules/agent.nix (no `Delegate`/`DelegateSubgroup` on the unit, no `linger` for an agent
+  account, `kernel.yama.ptrace_scope` ≥ 1; `checks.agent-assertions`), and the agent uid's write to the
+  unit's `cgroup.procs` refused, as itself and under `torq agent run` (`tests/agent-service.nix`); the
+  design's word that Yama hides `/proc/<pid>/root` was wrong (it does not, for a same-uid process outside the
+  sandbox; only the sandbox's process namespace does: KNOWN-GAPS 6zzo). *An unbounded session call*: the
+  doctor's and torq-mcp's calls to torqcli about their session end within 30 s, killed as a group past it.
+  *Taint said in one place*: `app::taint_line` (not the resident agent; a model another program could stand
+  in for; what it read) on the Proposals page, the conversation's taint line in the applet and window, and in
+  torqcli's apply prompt. The VM tests' fake models moved to a unix socket in a root-owned directory; agent-mcp
+  now also checks a resident proposal with its configured `http://127.0.0.1:…` model is tainted and not applied,
+  and the same with a root-held socket is. **Open, waiting on the owner (item 2 of the review):** the service's
+  state directory (its memory and its programs' home) is the agent uid's, so an agent-uid process outside the
+  launcher's sandbox (an administrator's `sudo -u torq-agent-<person> …`) could write it; the likely fix, a uid
+  of the resident service's own, changes decision 3.
+- **Amended: the resident agent's own account (decision 3; the owner, 2026-11-11, "Fix A").** Each person's resident
+  agent, `torq-agent@<person>.service`, runs as an account of its own, **`torq-resident-<person>`** — hidden: no
+  password, no login, no home (`/var/empty`), no group but its own (and `systemd-journal` where the doctor may
+  read the journal) — not as `torq-agent-<person>`. The person still sees one agent: `torq ask`, the panel,
+  its window and the Agent page talk to the resident; coding tools and `torq agent run` keep running as
+  `torq-agent-<person>`. Why: with one uid, any program of the agent's outside the launcher's sandbox (an
+  administrator's `sudo -u torq-agent-<person> …`) could write the service's state — its memory, its programs'
+  home, where a `nix.conf`'s plugin-files or a torqcli candidate would be read by the next resident task — and
+  read its credential (the model's key, `/run/credentials/…`, which systemd makes the unit user's). With its own
+  uid, the state directory, its home and the credential are the resident's, 0700/0400, and nothing the agent
+  uid can write is read by the resident's programs. **One identity at the broker**, settled with it:
+  - broker.json's `agent.agents` keeps mapping `torq-agent-<person>` → person; a new `agent.residents` maps
+    `torq-resident-<person>` → person. An account is the person's resident only if that map names it, its uid is
+    no person's, and the person has an agent (`agent.agents`).
+  - **Both accounts are the person's one agent.** The broker judges and records a resident's request as that
+    person's agent account: the socket adds `--agent torq-agent-<person>` for either; `data.agent` (and
+    `agent_for`) in the ledger is `torq-agent-<person>`; sessions, their caps, waiting proposals and ledgered
+    refusals are counted for that one agent; the list (`mayPropose`) is the same. Who called is still the
+    kernel's word in `data.caller`: `torq-resident-<person>` or `torq-agent-<person>`.
+  - **Residency comes from the uid; the control group is a second guard.** `--resident` is added only when the
+    caller is the person's resident account *and* its process is in `torq-agent@<person>.service`'s own control
+    group (the pidfd check, as before). The agent account is never resident, wherever it runs.
+  - **Trust applies only what the resident account itself sent** (`data.caller` is the resident account the
+    map names for that person, `via: socket`); `caller == agent` was step 1's, and an agent account's proposals
+    are always tainted now, so it never applied anything after step 5 anyway.
+  - The service checks it runs as `torq-resident-<person>`; torqcli takes both prefixes for an agent
+    (`is_agent`: a commit proposes and stops); the launcher, `--hold-frozen` and the shares are the agent
+    account's, as before (the resident gets no ACL to a shared folder: it never reaches one).
+  - Names: a person in `torq.agent.people` has at most 17 characters (`torq-resident-` and the name fit 31).
+- **Amended 2026-11-13 — approving what a person's agent does: one mechanism, the grant and the waiting ask (decided
+  by the owner, 2026-11-12; built 2026-11-13; ADR-052's amendment of the same day uses it for secrets).** The
+  owner's fixed points: "one agent per user"; "whatever user is running the agent is the one that should be
+  approving the tool calls for the agent, especially for secrets"; they "need to be able to auto-approve or blanket
+  approve, bypass permissions … for a regular user to an agent"; "the agent should still be fenced off from making
+  any changes to the system itself". This amendment and ADR-052's replace the note the design was written in
+  (`docs/DESIGN-agent-approval.md`), which is deleted with them.
+  - **One mechanism, in two ADRs.** This ADR owns the mechanism: the grant, the waiting ask, and the rule that an
+    agent's accounts never answer. What uses it: session trust (ADR-042 7), which is a grant that covers
+    proposals; grants of secret uses and the asking before a use (ADR-052); later the screen grant (decision 6),
+    which is not built. Nothing has approval machinery of its own. Of the resident agent's tool calls, the
+    observe tools run without asking and `propose_change` is a proposal, applied by a person. A coding tool's own
+    permission prompts are its own, in the terminal of the person who started it, and its "skip permissions"
+    mode stays allowed (decision 5): what it changes in the system is only proposed.
+  - **The grant** (`broker/src/session.rs`). One type and one family of ledger entries: `trust_granted` with
+    `data.covers` (`proposals`, `secret <name>` or `all-secrets`), `trust_revoked` and `trust_expired`. An entry
+    from before, which says no `covers`, is trust in proposals.
+    - A person gives one, to their own agent and no one else's. A person with no agent is refused.
+    - Giving one asks the person's own password; ending one asks none. Why: a grant outlives the moment, and the
+      password keeps a program running as the person from granting quietly on their behalf. From the desktop the
+      broker raises COSMIC's dialog itself (ADR-045 5), and the dialog's text is the broker's: what is granted,
+      for how long, and in capitals when it holds in a session that read untrusted text.
+    - One grant of a thing at a time: a second of the same is refused until the first is revoked or over.
+      Added 2026-11-14: `secret-grant --replace` ends the person's own grant of the same thing in the same step that
+      makes the new one, after every check and the password (so a grant refused, or a password cancelled, leaves the
+      old one as it was). Only the panel's dialog uses it; without it a second grant is still refused.
+    - It ends at its time (60 minutes at most for proposals, 480 for secret uses), whatever its entry's `until`
+      says, or when the person ends it. The broker writes `trust_expired` at the next operation that looks.
+    - It covers the one thing it names. A grant of secret uses applies no proposal, and trust in proposals lets
+      no secret be used (`broker/tests/sessions.rs`).
+  - **The waiting ask** (`broker/src/ask.rs`). A thing that needs a person is kept in the broker's state directory
+    under a number, for at most 2 minutes (`torq_wire::secrets::ASK_WAIT_SECONDS`). Today the one such thing is a
+    use of a secret.
+    - No request and no connection waits at the broker. The asker is told its number at once and asks again
+      about it (the secrets daemon, once a second). As first designed the request itself waited; that held one
+      of the four connections the socket gives an account, and two agents' waiting uses refused everyone's.
+    - Only the person the agent serves answers. The socket's gate takes the person from the broker's own record
+      of the ask and the caller from the kernel (`SO_PEERCRED`); the broker checks the name again. An
+      administrator is not asked in their place, and the agent's accounts never answer.
+    - The first answer stands. With none in 2 minutes the thing is refused.
+    - Each asked use has exactly one entry: `secret_use_approved`, `secret_use_denied` or
+      `secret_use_timed_out`, with who answered and where (`dialog` or `terminal`). Where is the word of the
+      program that sent the answer, run as the person, and is not checked; who is the kernel's word.
+    - A one-off answer asks no password: a person's own secrets are already theirs to change without one.
+    - What is kept of an ask is in two parts that never mix. The broker's facts: the person, the agent account
+      and the account that called (the agent's, or the resident's), whose secret and its name, the host, HTTPS
+      or SSH, the session, and whether that session read untrusted text. And the agent's own words: one line
+      of at most 200 characters, its control and bidirectional characters taken out (torq-wire's cleaning). An
+      answer names the number, so it acts on the facts. The agent's words are never in the ledger.
+    - Against a flood of asks: at most 3 uses of one agent wait at once, across both its accounts, and one more
+      is refused at once ("3 uses are waiting for you already"); a person is asked at most 10 times about one
+      session, and 30 times an hour about one agent whatever sessions it names (10 of them for uses that name
+      none); and a denial can be for the rest of the session (`secret_use_denied` with `for: session`). A use
+      refused by a limit is on the ledger as refusals were: once for each session and secret (ADR-052, step 2).
+  - **Where a person answers, as built.** At a terminal: `show system secrets waiting`, then
+    `request system secret approve <n>` or `deny <n> [session]`. On the desktop: TorqOS's panel applet
+    (`torq-applet`, `settings/src/applet.rs`), whose popup is the dialog.
+    - Why the popup, and not a window of its own: the applet already runs for the person's whole session and
+      already asks the broker; a popup is one surface, so one dialog at a time is its shape; a window would be a
+      new program with a menu entry and a single-instance name to keep (KNOWN-GAPS 6zzm), and the applet would
+      still be needed to watch and to notify.
+    - The applet asks the broker what waits for the person (`secret-waiting`) every 10 seconds, and every 2
+      while a use is shown; only for a person who has an agent account. Each asking is one request, so one
+      short-lived broker process, which takes the secrets' lock; while a use waits it is two, the second for
+      the grants in force (below). Its cost has not been measured.
+    - A use that begins to wait gives a notification: fixed words and the broker's facts, never the agent's
+      words. Clicked, it opens the popup. It is taken down when that use is no longer the one in front. The
+      panel's mark has the warning badge while a use waits, and a press on it opens the same dialog.
+    - The dialog shows the broker's facts first, as rows: the secret and whose it is; HTTPS or SSH and the host;
+      who asked ("your agent" for the resident account, "a coding tool run as your agent" for the agent
+      account); what is known of its session; then the time left. Under a line that says they are the agent's
+      own words and that nothing has checked them, it shows those words: plain text, in a fixed-width font,
+      broken into lines of 30 columns by `torq::app` and not by the widget. Each line begins with a
+      left-to-right mark (U+200E) and then a visible mark, so the visible mark leads the line even where the
+      agent's words begin with right-to-left letters. So no line of the agent's can pass for a row.
+    - The buttons: **Allow once** (`secret-approve <n> --where dialog`); **Allow for…**, which sends the grant
+      and, only if it was given, the approval of this use (refused or its password not given, the use still
+      waits and the person is told); **Deny** (`secret-deny <n>`); and **Deny, and don't ask again this
+      session** (`--rest-of-session`), only where the use names a session. None of them is the highlighted
+      button, and the popup has no Enter or default action: nothing allows by default.
+    - Where the person already allows the very secret asked about (their own grant of that secret holds, and
+      this use asked all the same), the broker would refuse a second grant, and the use has two minutes. The dialog says
+      so with the offers of "Allow for…", and choosing one asks the password and sends the grant with `--replace`,
+      which ends the old one in the same step that makes the new one; then it approves the use, each only if the one
+      before was done. If the new grant is refused or its password cancelled, the old one stands, and the note says
+      so (amended 2026-11-14; first built as revoke, then grant, which left the person with neither). This was chosen over
+      telling the person which line to type.
+    - One dialog at a time: the lowest number is shown, with how many others wait (a line that is always
+      there), and the next only when that one is over. What became of a use (the answer given, or that it was
+      answered at a terminal, or that its time is over) is a note that stands alone, with an OK, before
+      anything else is drawn: never inside the next use's dialog. With another use waiting behind it, it
+      gives way after four seconds if it is not read sooner. A failure does not: what was not done, or not all
+      of it (a grant given whose approval then failed), stays until it is read, is never written over by what
+      happened next, which is said after it, and is not dropped when the popup closes.
+    - Every button's message carries the number of the use it was drawn for. A press is taken only for the use
+      whose dialog is drawn, not while an answer is on its way, and not in the first second after what is drawn
+      changed otherwise than by an answer being sent: a use taking another's place, the popup opening, the
+      count of others changing, "Allow for…" opening or closing, an answer coming back, a note giving way. The
+      popup's own buttons (Confirm, Restart) wait the same second after a note is read. So a click meant for
+      what was there before lands on nothing. Nothing in the dialog changes its height while a use is shown but
+      those changes: the countdown is one short line at any value.
+    - What the dialog says, which buttons it has, what each sends, which note is shown and when a press is
+      taken are decided in `torq::app` and tested there (`cli/src/app.rs`, `approval_tests`); the settings
+      crate lays them out.
+  - **Differs from the design as first written, and kept (confirmed 2026-11-13).** "Allow for…" on a use from a
+    session that read untrusted text (every coding tool's) offers only grants that hold there: this one secret
+    for 60 or 480 minutes, in the destructive style with a warning sentence. A use from a clean session is
+    offered: the agent's sessions running now, 60 minutes, 480 minutes. The design offered all of them on every
+    use; but a grant that does not say tainted-too would be given, with a password, and the same session's
+    next use would ask all the same. "This session" is every session of the person's agent running when the
+    grant was given, for 8 hours at most: the broker knows no end of a session.
+  - **Tested, and not.** Broker and torqcli units (`broker/tests/secrets.rs`, `broker/tests/sessions.rs`,
+    `cli/src/app.rs`, `cli/src/secrets.rs`, the grammar's and the completion's tests), each new guard in torqcli
+    seen to fail with it broken. `tests/secrets.nix` (the asks, the answers, the time-out, the limits, a grant
+    at a terminal) and `tests/desktop.nix` (the applet sees a waiting use and raises its notification; the
+    answer the dialog sends is recorded as the dialog's) ran and passed in the full check of 2026-11-14. The dialog has been
+    type-checked only: it has not been drawn or pressed on any machine, and no test clicks in the panel.
+    Whether COSMIC shows a popup the applet opens by itself, for a clicked notification, has not been tried.
+- **Amended: two second lines of the resident rule (2026-11-14).** *A missing model key*: systemd refuses the
+  agent's unit before any command of it runs when nothing is at `apiKeyFile` (it loads the credential for
+  `ExecCondition` and `ExecStartPre` too; tried on systemd 260.5), so a check inside the unit cannot say it.
+  Decided: the way to a start is left as it was, and a unit of its own (`torq-agent-key@<person>.service`,
+  the agent unit's `OnFailure`) says it afterwards in the agent unit's journal. Not chosen: a unit the agent's
+  would require before it starts, since a socket whose service's dependency fails is expected to be started again
+  at once until systemd's limit (not tried); and no way that hands the key over by TorqOS's own code. *Nothing delegated, a
+  package's unit files included*: a package's files cannot be read at evaluation without building the
+  package, so they are read in the units as built, by a build the system's build depends on
+  (`modules/agent-units-check.nix`). The evaluation's assertions stay: they answer at `commit check`, with
+  the option's name. `checks.agent-units`, `checks.agent-assertions`; the VM subtest for the key is written
+  and has not run. Open: KNOWN-GAPS 6zzo.
+- **Amended: whose the agent's unit files are (2026-11-14, later the same day).** The check above refused one
+  key, `Delegate`, and a package's drop-in could still set the agent's user, its command, its credential or
+  its sandbox. Decided: no list of keys (it has no end) but whose the files are. The module tells the check
+  each of its units and the one store file NixOS makes of it; in the built directory each must be a link to
+  exactly that file, nothing else may be named as the agent's units are (a mask to `/dev/null` aside), and no
+  drop-in directory that systemd applies to them may be there: their own, the templates', `service.d`,
+  `socket.d` and the dash-cut ones. Sound because NixOS links a configuration's unit to its own derivation
+  and a package's to the package, and puts every drop-in in a directory: the link's text and the directory's
+  being there are the whole of it. Not chosen: comparing each unit's merged text with what the module expects
+  (systemd's merging would have to be done again here). Not judged: the configuration's own text, which is a
+  ledgered commit, and what root writes on the running machine. `checks.agent-units` (run, the flake's hosts
+  included). Open: KNOWN-GAPS 6zzo.
+- **Amended: what the agent's unit files say (2026-11-14, later still).** The check above held each unit to
+  "the file this configuration wrote", and any module could make the configuration write another
+  (`serviceConfig.User = lib.mkForce "root"`). Decided: each of the agent's units must be, byte for byte, the
+  text TorqOS's module means, which is the module's own values put through nixpkgs' own types and unit writer
+  (`utils.systemdUtils`), compared with the finished file in the units as built and, earlier, by an assertion.
+  The whole text, for the same reason as before: no list of settings that matter has an end. Not chosen:
+  asserting chosen settings of `config.systemd.services` (a list again, and `systemd.units.<name>.text` goes
+  round it); writing the expected text by hand (NixOS's rendering copied, and broken by every nixpkgs bump);
+  the option's own type for the values (a module that extends it for every service would change both sides
+  alike). No drop-in is merged here: none is allowed. Also decided: an alias of one of these units is refused
+  (systemd applies the alias's drop-ins to the unit); the list of drop-in directories follows systemd 260.5's
+  source (`torq-@<person>.service.d`, `torq-@.service.d` and the key unit's were missing); `.wants`,
+  `.requires` and `.upholds` stay unread, because systemd takes only names from them; and a package's generic
+  `service.d` drop-in stays refused with no way round, the log now naming the file and its package. Not held:
+  what every service gets (`systemd.globalEnvironment`, the default `PATH`, the manager's defaults).
+  `checks.agent-units`, `checks.agent-assertions` (run). Open: KNOWN-GAPS 6zzo.
+- **Amended: a missing key said to the person (2026-11-14, later the same day).** A person who is no
+  administrator was told only that their agent did not answer. Decided: the root unit that says the missing
+  key in the journal also leaves an empty file of root's, `/run/torq/agent-key-missing/<person>`, and
+  torqcli's client says "the model's key is missing; an administrator must install it" when it finds that
+  file after a failure. Nothing is widened: the file holds nothing, the key's directory stays closed, no start
+  happens without the key. The file is taken away by the agent unit's first command at the next start that has
+  its key. Not chosen: letting the client look for the key (it cannot, by design), or a helper that answers
+  for root. torqcli's units and `checks.agent-assertions` (run); the VM subtests are written and have not
+  run. Open: KNOWN-GAPS 6zzo.
+- **Amended: the socket outlives failed starts; a word that stays stops the start (2026-11-14, later still).**
+  With the key missing, one `torq ask` left the agent's socket stopped for good: the waiting connection made
+  systemd start the failing service again and again until its limit of starts, which stops the socket
+  (reasoned from systemd 260.5's source; not seen on a machine). Decided: `FlushPending=yes` on the socket and
+  `StartLimitIntervalSec=0` on the unit, so one question is one start and no failed start costs the socket; the
+  key put back, the next question is answered with nothing restarted. Not chosen: a path unit that watches the
+  key and restarts the socket (a third unit of root's to hold to its text, and it mends only this one cause of
+  a failed start); the limits made larger (any limit is reached). And the agent unit's first command now fails
+  the start when it cannot take away root's word of a missing key, saying so, instead of going on: an agent
+  that runs never has a word left against it. Not chosen: the client judging a word stale by its age (a word
+  written a moment late would then be missed on a busy machine). `checks.agent-assertions` (run); the VM
+  subtests are written and have not run. Open: KNOWN-GAPS 6zzo.
+
 ## ADR-052 — Secrets the agent may use and never read: `torq-secrets`
+- **Note, 2026-11-16.** Decision 4 and the amendment of 2026-11-13 speak of a session that read untrusted text
+  and one that did not, of three words for when a person is asked, and of three kinds of grant. Since phase 2
+  of ADR-055 every use of an agent's counts as the first kind, and the amendment of 2026-11-16 (the last one
+  below) took out what that left without effect: read the older text for why, and that amendment for what a
+  person types and reads now.
 - **Status:** accepted, 2026-11-10; its four questions settled by the owner the same day (below). Proposed
   2026-11-10 (the owner: "is it possible to allow the torqos-agent to access and use passwords from the secret
   manager without exposing the secret to the AI? … store secrets and allow AI to use them and limit which
@@ -2057,10 +3001,15 @@ off many times a day.
        its standard input; typed into a window or terminal; HTTP to a host the request names; a shell "with the
        secret loaded". Each would hand the value to something the agent controls. A new operation is added to
        the list only by an ADR that says how it is bound.
+     - **A model's API key, added by the model proxy** (amended 2026-11-18, ADR-059): a token whose rule says it
+       is the key of a provider's models (`model { provider anthropic }`), handed to the model proxy's account
+       alone and put by it in the `x-api-key` header of the requests of the agent the rule names, to the
+       provider's one fixed host, where the request asks for it by TorqOS's placeholder. ADR-059 says how it is
+       bound.
      What a use can do is what the credential can do at that host: a token with full `repo` scope used on
      `api.github.com` can delete repositories there. The rule limits where the secret goes, not what the
      remote end lets it do, so a narrow credential (a fine-grained token, a deploy key) is the person's
-     lever, and TorqOS Settings says so when one is added.
+     lever, and TorqOS Settings says so when one is added (on its Secrets page, since 2026-11-12: step 5 below).
   4. **Approval, and taint.** `approve` in the rule sets when a person confirms a use: never, the first use in
      each agent session, or each use. Confirming happens in COSMIC's dialog or at a terminal (ADR-045's
      approvals), showing the secret's name, the operation, the target, the session and its reason. **A tainted
@@ -2088,8 +3037,12 @@ off many times a day.
      session that touched a secret even when its rule asks no approval. Every later use goes only to the
      daemon's log.
   4. **Values can be entered in TorqOS Settings** ("yes"), in a masked field. The value goes from the window
-     to the daemon over its socket and is held nowhere else. Entering one is then no longer a terminal-only
-     step (`app::needs_terminal`).
+     to the broker over its socket, as torqcli's own does (the request's own field), and the window holds it
+     no longer than that. Entering one is then no longer a terminal-only step. (Wording corrected 2026-11-12,
+     as built: this said "to the daemon over its socket", written before "Who holds what" below gave the
+     values to the broker; the daemon takes no value from anyone. It also named `app::needs_terminal`: the
+     Secrets page is the window's way, and `request system secret set` typed on the window's Command Line page
+     opens a terminal, as a password does.)
 - **Consequences:** New code: the `torq-secrets` daemon (store, rules, the proxy, the SSH agent, the log), the
   `secrets` tree in the schema, its entry on the agent's deny list, the commands above, and a Secrets page in
   TorqOS Settings. Reused: `systemd-creds`, curl, OpenSSH's agent and its destination constraints, the
@@ -2149,8 +3102,8 @@ off many times a day.
   daemon asks of the broker (`secret-use`, open to that account alone, which may ask nothing else). The broker reads
   who is connected from the kernel's own table itself, both ends of the connection (the client's is the actor, the
   other must be the daemon's), judges the use by the rule at HEAD, records the agent's first use in each session,
-  and gives the value, header and prefix for this request. Until approving is built (step 4) the agent's use is
-  only from an untainted session (`X-Torq-Session`) of a rule that asks no approval; anything else is refused. The
+  and gives the value, header and prefix for this request. Before step 4 (built 2026-11-13: the last amendment below) the agent's use was
+  only from an untainted session (`X-Torq-Session`) of a rule that asks no approval; anything else was refused. The
   daemon sends with curl (its configuration, and the value, on its input; `--disable`, HTTPS, the certificate
   checked, no redirect followed, no proxy, no URL globbing), asks for no compression and refuses an answer it cannot
   check, drops a program's own header of the secret's name, and replaces the value in what comes back: as it is,
@@ -2209,6 +3162,226 @@ off many times a day.
 - **Not:** a browser password manager (the person's own: KeePassXC, Bitwarden, the browser's); a sync service
   for secrets (ADR-039); handing the agent any secret "just this once". There is no fallback route around the
   guarantee: a task that needs a value in hand is done by a person.
+- **Amended 2026-11-11 — the scope, and step 5 deferred (the owner):** secrets are the narrow store for the
+  tokens and keys that programs use, the agent's and a person's own: a program uses one and never reads
+  it. They are not a general password manager.
+  A person's everyday passwords are left to a password-manager app such as 1Password, and TorqOS does not try
+  to be one. Secrets are command line only for now. So step 5, the Secrets page in TorqOS Settings, is
+  deferred, and every part of TorqOS Settings this ADR names above (Decision 4's values entered there,
+  what it says when a secret is added, the commands it shares, the Secrets page) waits with it. Step 4 (approvals and taint) is unchanged: still to build, after rc1 (built 2026-11-13: see the last amendment below). Nothing
+  is renamed: the commands, the `secrets` tree and `torq-secrets` stay as built.
+  - **2026-11-12: the owner reversed the deferral of step 5.** The Secrets page is built (below). The scope
+    stands as this amendment says: the narrow store for the tokens and keys that programs use, not a password
+    manager, and the page says so. Step 4 was still not built then (built 2026-11-13: see the last amendment below).
+- **Step 5 built (2026-11-12): the Secrets page in TorqOS Settings** (`settings/src/window/secrets.rs`), what the
+  command line does and nothing more.
+  - **The list** is what `show system secrets` reads, each secret a row (`torq::app::secrets_status`, over
+    `secrets::listed`, which `show system secrets` itself now prints from): its name, whose it is, and the
+    command line's own words for what it is and what it may be used for. Never a value: nothing in that reading
+    has one. A row is chosen, and the rest of the page is about that secret; "A new secret" takes a name typed.
+  - **Each action is torqcli's own line**, shown on its row and run by torqcli's session in the window
+    (`Message::Act`): `allow` and `disallow` (`https <host>`, `ssh <host>`, `agent`), `approve` (`never`,
+    `first-use`, `each-use`) and `delete`, each ending `user <person>` for a person's own. What the chosen
+    secret is allowed now is shown, each use with the line that takes it back. The broker asks what it asks of
+    torqcli: nothing for a person's own, an administrator's approval in COSMIC's dialog for the system's. The
+    approve rule is offered as the command line offers it, and the page said that the asking itself (step 4, then)
+    was not built. **Delete takes two presses:** the first only asks ("Really delete …?"), and anything else
+    done on the page takes the question back; the window has no other confirmation of its own to reuse (a
+    command's own question is asked in its dialog, and `delete` asks none).
+  - **A value is the one thing that is not a line.** It is typed twice in masked fields (dots, no way to show
+    it, nothing to copy or cut) and goes through `torq::app::secret_set` to `Real::keep_secret`, the same code
+    torqcli's `set` ends in: a private file in memory (the session's runtime directory, else `/dev/shm`), read into the socket
+    request's own field. It is part of no command, argument, environment, log, notification or message; the
+    page shows `request system secret set <name>` without it, and the ledger records the set without it, as
+    before. Refused before anything is sent, in words that repeat nothing typed: no value, the two not the
+    same, more than 16 KiB, a name that is not one. Who may set what is the broker's to say, from the caller
+    the kernel names, unchanged: the broker was not changed for this step.
+  - **In the window's memory.** The window is made non-dumpable (as torqcli is while it holds a password or a
+    value, ADR-040) the first time a person does anything on the page (the list arriving is not that), and
+    stays so until it is closed. Both fields are emptied when Keep is pressed, kept or refused, and the two
+    strings are dropped when the broker has answered. Not promised: COSMIC's text field keeps its own copy of
+    what it shows until it is next drawn empty, and memory given back is not overwritten (no zeroing type;
+    none was added). A value pasted stays in the clipboard. KNOWN-GAPS 6zzp, 6zzq.
+  - **A non-dumpable window and the approval dialog.** Every later approval the window asks is asked of polkit
+    about a non-dumpable process. Read and measured (KNOWN-GAPS 6zzr has the detail): the broker names the
+    caller by pid, start time and uid, from the socket's peer and `/proc/<pid>` (its folder's owner, `cgroup`,
+    `stat`); polkit reads `stat`, `status` and `cgroup`; COSMIC's agent reads nothing of it. For a
+    non-dumpable process those files become root's and stay readable by all, and the folder stays the
+    person's. polkit 127 answered the same for a non-dumpable process as for an ordinary one. The dialog
+    itself, end to end, is a check in `tests/desktop.nix`, passed in the full check of 2026-11-14.
+  - **Left to the terminal:** reading a value back (`request system secret show`), and a value from a file
+    (`set <name> file <path>`, an SSH key of several lines): the window has no file chooser, and one was not
+    added for this. On the window's Command Line page, `request system secret set <name>` and `show <name>`
+    open a terminal, as a password does (`app::needs_terminal`): before, the first was answered "typed at a
+    terminal" and the second would have printed the value in the window.
+  - **Tested:** torqcli's unit tests (a stand-in broker is given the value in its private file, and it is in
+    no argument, environment, log or answer, kept or refused; the refusals; the list's reading, a rules file
+    that cannot be read among it; what goes to a terminal), each seen to fail with its guard broken.
+    `tests/secrets.nix` has a subtest that keeps a value through `app::secret_set` (an example program built
+    for the tests alone), uses it, and looks for it in every file of the machine; `tests/desktop.nix` has the
+    non-dumpable client's approval. Both passed in the full check of 2026-11-14. The page itself has no test: nothing drives
+    the window (KNOWN-GAPS 6zzr).
+- **Amended 2026-11-12 — whose agent, with one agent per person (ADR-051 3; the first part of the design that
+  ADR-051's amendment of 2026-11-13 records; built on `work/agents`):** `torq-agent` in a person's own rules means that person's
+  own agent, both of its accounts (`torq-agent-<person>` and `torq-resident-<person>`, by the broker's map), and no
+  other person's. The system's rules name each agent that may use a secret by its account (`actors [
+  torq-agent-alice ]`, `request system secret allow <name> agent alice`); the bare word is refused there, as
+  saying no one's agent. An agent's use, and its SSH socket's grant, name a session of its own agent account's, never another's,
+  and of its own kind: the resident account's only the resident agent's, the agent account's only another
+  program's (a session's id is in the ledger for every account to read). For a use, "resident" rests on the
+  resident account's uid alone: the daemon vouches for the uid of its loopback peer, and the broker has no
+  pidfd or control group of the caller there, as it has on its own socket. Approval
+  (Decision 4) was not yet built when this was written (it is now: the next amendment), and only the resident agent starts a session untainted, so until it was, no
+  agent's use was let through: a coding tool's session is tainted from its start, and the resident agent has no
+  tool that sends HTTPS or signs (KNOWN-GAPS 6zzs).
+  The Secrets page (step 5) follows it: a person's own secret offers their own agent, as before; a system
+  secret shows each person's agent it names, each with the line that takes it back, offers the person's own,
+  and leaves anyone else's to the command line (`allow <name> agent <person>`).
+- **Amended 2026-11-13 — step 4 built: when a use asks, what a grant of secret uses covers, and taint (the owner,
+  2026-11-12: "use your rec", and for taint both the recommendation and its second alternative). Amends Decision
+  4; the mechanism is ADR-051's (its amendment of this day).** What the amendment of 2026-11-12 said was not
+  built, is: an agent's use that needs a person now waits for one, and is no longer refused.
+  - **Who is asked:** the person the agent serves, and only them (ADR-051). For a system secret too: the
+    administrator decided that the agent may use it at all, by naming its account in the rule, and the person
+    running the agent approves each use.
+  - **When a use asks** (`broker/src/secrets.rs`, `asks`), where no grant covers it: the rule says `each-use`; or
+    it says `first-use` and this is the first use in the session; or the use names no session; or its session
+    read untrusted text. A person's own use never asks. Every program run as `torq-agent-<person>` starts its
+    session tainted (ADR-051 step 5), so a coding tool's use always asks unless a grant or the rule says
+    otherwise, below.
+  - **The wait:** 2 minutes. The HTTPS request or the SSH signature waits with it, at the daemon, which asks the
+    broker about the use's number once a second and holds no connection meanwhile; at most 24 uses wait at the
+    daemon at once. An approved use is judged again as things stand when it comes back for its answer (its rule,
+    its host, whether its session has since read untrusted text) and is let through once.
+  - **What a person can let their own agent use without asking** (a grant, ADR-051; their password):
+
+    | What | Command | How long |
+    |---|---|---|
+    | One secret, in the agent's sessions running now | `request system secret allow <name> session` | until those sessions are 8 hours old |
+    | One secret, for a time | `request system secret allow <name> for <minutes> [tainted-too]` | 1 to 480 minutes |
+    | All their own secrets, for a time | `request system secret allow all for <minutes>` | 1 to 480 minutes |
+    | One secret, always | the rule's `approve never`, or `never-even-tainted` (below): a commit to their rules | until they change it |
+
+    `user <you>` after the first two names a secret of the person's own; without it, a system secret whose rule
+    names their agent. Seen with `show system secrets allowed` and on the Secrets page; ended with
+    `request system secret allow revoke <name> [user <you>]` (that one secret's: the system's, or with `user`
+    their own, as the grant read the same words), `allow all revoke` (the grant of all their own secrets, and
+    no other), or `allow revoke` and `allow revoke all` (every grant of secret uses they gave); there or at a
+    terminal, or at its time. As first built, ending by name ended the person's own and the system's of that
+    name together, and nothing ended the grant of all alone (the broker's `secret-revoke`, changed 2026-11-13).
+  - **What a grant never covers:** anything that changes the system, which stays a proposal applied by a person;
+    a secret whose rule does not name this agent (a grant widens no rule, and is refused, saying so); another
+    person's secrets or another person's agent; a host or an operation the rule does not name; reading a value
+    back, setting one or deleting one. A grant of all covers the person's own secrets and never a system one,
+    is for minutes and never for a session. A denial for the rest of a session holds against a grant given
+    after it, until that session is over.
+  - **Taint, the owner's two decisions (2026-11-12).** Decision 4 said a tainted session needs approval for every
+    use, whatever the rule says. That stands except where a person says otherwise in one of two ways, each of
+    one named secret, each with their password, and neither ever for all secrets.
+    1. **A grant that says `tainted-too`:** one named secret, for minutes (1 to 480), not for a session. It is
+       shown in capitals at the terminal and in the destructive style on the desktop, and its entry says
+       `tainted_too`. An entry that says it of all secrets is not honoured. Why: every coding tool is tainted from
+       its first request, so without this no blanket approval ever reached Claude Code's uses, which is what the
+       owner asked for.
+    2. **The rule's `never-even-tainted`**, standing: `request system secret approve <name> never-even-tainted
+       user <you>`, in a person's own rules only (the system's rules cannot say it). The commit that newly says
+       it asks their password, though their own rules otherwise change without one; the dialog and torqcli say
+       which secret and what it will do in the broker's words, ahead of the reason the change gives. Session
+       trust never applies such a change, and an undo that would bring the word back is refused. The secret is
+       marked wherever it is listed. It holds until they change it, so a person who works with a coding tool
+       does not grant again every 8 hours.
+
+    What still holds under both: the value goes only to the rule's hosts and is never in the agent's hands. A
+    prompt injection can then spend the credential at those hosts, as far as the credential reaches there, so
+    a narrow credential stays the person's lever (Decision 3). Not taken: taint always asks, whatever is granted.
+    It is safer against injection, but under it a coding tool's uses could never be approved in advance.
+  - **Whose agent, the reasons** (the amendment of 2026-11-12 has the rule). A person's `torq-agent` means both
+    accounts of their agent because the person sees one agent; what differs between the resident agent and a
+    coding tool is taint, not a second name. A system rule names each agent's account because a system
+    credential is the administrator's to lend: "every agent" would hand it to the agents of people added later,
+    with no one deciding to. Naming a person in `actors` is still that person's own use. A system rule that
+    still says the bare word fails to parse and says what to write instead; nothing is migrated by itself, as
+    there is no install base (the owner, 2026-11-12).
+  - **What is recorded:** each asked use once (ADR-051: approved, denied or timed out, by whom and where). A use
+    that goes under a grant names it: the agent's first use of a secret in each session under each grant is
+    `secret_first_use` with the grant's number. A use no one is asked about is on the ledger as before, the
+    first in each session. The daemon's own log has every use. Never the value, and never the agent's words.
+  - **The Secrets page** (step 5), as it is now: at its top, everything the person allowed, the grant of all
+    their own secrets first and then each named one, each with its end ("at most" for a grant of the agent's
+    sessions, which ends for each session when that session is eight hours old), in the destructive style that
+    it holds even from a session that read untrusted text, and a button that runs the torqcli line that ends
+    that grant and no other. Under the chosen secret, every grant that covers it, another person's included
+    (theirs to end). A secret whose rule is `never-even-tainted` is marked in the same style, and for a
+    person's own secret that rule is offered as torqcli's line. Its caption no longer says the asking is not
+    built. The applet's dialog is ADR-051's.
+  - **Limits, said plainly:** KNOWN-GAPS 6zzs. Among them: the resident agent, whose sessions can start clean,
+    has no tool that sends HTTPS or signs, so today every agent use that reaches the daemon is a coding tool's
+    or `torq agent run`'s; the agent's own words reach the person for HTTPS (`X-Torq-Reason`) and not for SSH.
+  - **Tested:** `broker/tests/secrets.rs` and the broker's units (each rule of asking, the answers, the first
+    answer, the time-out, the limits at their numbers, the grants and what they never cover, both taint
+    decisions); torqcli's units. `tests/secrets.nix` states the same at the socket and the terminal on a real
+    daemon and host, and `tests/desktop.nix` the applet; their edits of 2026-11-13 passed in the full check of 2026-11-14.
+- **Amended 2026-11-16 — secrets say only what they do (the owner's decision, through the controlling session;
+  KNOWN-GAPS 6zzu). Amends Decision 4 and the amendment of 2026-11-13.** Since phase 2 of ADR-055 the broker
+  cannot tell a use that follows untrusted text from one that does not: every program of an agent's counts as
+  having read some. What the rules and grants said for the other case did nothing any more. The principle of
+  this amendment: what happens stays exactly what it was on the day before, and only the words and commands
+  that do something remain. Nothing was made looser.
+  - **When a person is asked: two words.** `each-use` (the default: asked each time) and `without-asking` (a
+    person's own word for a secret of their own, never the system's, set only with their password; the change
+    that sets it says so in the broker's words, "YOUR AGENT WILL USE … WITHOUT ASKING YOU, WHATEVER IT HAS
+    READ"). A rule stored with a word from before is read as what it did in practice, never as anything
+    looser: `first-use` and `never` asked at every use, so they read as `each-use`; `never-even-tainted` was
+    the one that did not ask, so it reads as `without-asking` (`wire/src/secrets.rs`, the type's own
+    `Deserialize`). Only today's two words are typed. A rules file is written back in today's words the next
+    time torqcli changes it (a `request system secret allow`, `disallow`, `approve` or `delete`: one change,
+    made at once, whose diff then shows the old words replaced beside what was asked for; it is not a
+    candidate's change, so `show | compare` is not where it is seen); nothing changes in what is asked.
+  - **One kind of grant:** this one named secret, for 1 to 480 minutes, whatever the agent reads meanwhile
+    (`request system secret allow <name> for <minutes> [user <you>]`; the person's password). It is the kind
+    that was typed with `tainted-too`; there is no such word to type now. Gone from the broker, the wire
+    crate, torqcli's grammar and help, the panel's dialog and the Secrets page: the grant of all a person's
+    own secrets (`allow all for <minutes>`, `allow all revoke`, `secret-grant --all`, `secret-revoke --all`),
+    the grant for the agent's sessions running now (`allow <name> session`, `--session`), and the grant of
+    one secret that did not hold after untrusted text. `all` is no word of `allow` any more: `allow all for
+    5` names a secret called all, as any other name. `allow revoke all` still ends every grant a person gave.
+  - **An old ledger's grants of the removed kinds read as none** (`Covers::read` in `broker/src/session.rs`: only
+    an entry of one named secret with `tainted_too: true` and no `scope` is a grant). They let no use of an
+    agent's through before either. The ledger's bytes are untouched and verify; a fixture written by the
+    broker of the commit before holds one of each kind (`wire/tests/fixtures/secret-grants-before.jsonl`). One
+    consequence: a repository whose ledger has such a grant still standing was refused by a new machine
+    adopting it, and is adopted now. That changes nothing a machine does: nothing honours the grant. A new
+    grant's entry still carries `tainted_too: true`, the ledger's word for the one kind there is.
+  - **What the broker no longer keeps or says.** A session's record has no `tainted` of its own that secrets
+    read (a record from before is still read). A waiting use's facts have no `tainted` and no `why` (a
+    waiting-use file from before is still read, with the two left out); `secret-waiting` no longer prints
+    them. An approved use is no longer refused because "its session read untrusted text while it waited":
+    that told a clean session from one that no longer was, and there is no clean one. `secret-grants` prints
+    each grant's `covers` as `{"name": …, "system": …}`, with no `tainted_too` and no `session`;
+    `secret-revoke` prints no `all_until`.
+  - **What a person reads.** Why they are asked is said once, in one sentence, wherever a waiting use or the
+    choice is shown (`show system secrets waiting`, the panel's dialog, the Secrets page, the help of
+    `approve`): "TorqOS cannot see what your agent has read (a web page or a log line can carry instructions
+    meant for it), so it asks you each time unless you said otherwise for this secret." Nowhere does a person
+    read "tainted", or "a session that read untrusted text" as a condition to work out. The dialog has no
+    "Its session" row; "Allow for…" offers "For 60 minutes, without asking you" and "For 480 minutes (8
+    hours), without asking you", in the destructive style, with what that gives up. The Secrets page offers
+    "Ask me each time" and, for a person's own secret, "Never ask me"; and, new on the page, the same two
+    allowances as the dialog, as torqcli's line, where the broker would give one (the person's agent may use
+    the secret, its rule asks, and they have not allowed it already). Its caption about a coding tool run as
+    the agent is gone. A secret that never asks is marked `[!! NEVER ASKS YOU]` in `show system secrets`.
+  - **Left as it was:** "Deny, and don't ask again this session" (`deny <n> session`): the broker still
+    refuses that secret's later uses in that session of the agent's, so the word names something real. The
+    ledger's own field names (`tainted`, `tainted_too`) and the broker's `session-taint`, which still adds to
+    a session's record what its program read (proposals show it).
+  - **Tested:** the wire crate's units (each old word and what it reads as; what is written back);
+    `broker/src/session.rs` (the fixture: only the one kind is a grant), `broker/tests/secrets.rs`,
+    `sessions.rs`, `audit_030.rs`; torqcli's units (the grammar refuses the commands that went; the dialog's
+    and the page's model; every line the page fills in is a command). `tests/secrets.nix`: a rule stored as
+    `never` and one as `first-use` ask each time, the commands that went are refused, a grant lets uses
+    through and its end asks again, `without-asking` is set only with the person's password and then lets
+    uses through, and the system's rules cannot say it. What was run, and when, is in
+    `docs/HARNESS-AS-A-SYSTEM.md`. The Settings crate is type-checked only.
 
 ## ADR-053 — A waiting change approved on a moved configuration: re-checked, applied only if it does exactly what was shown
 
@@ -2277,9 +3450,8 @@ content at the next), and a proposal must be judged on what it does, not on what
   `the_agents_waiting_proposals_that_apply_would_refuse_do_not_count` (a narrowed list, a diff not kept);
   `the_agents_record_never_blocks_setup_or_the_agent` now frees the agent by a person changing the same file.
   Mutation-checked: counting by base only, counting every proposal, not judging the list, and counting a
-  proposal whose diff is gone each fail a test. Still open: a person cannot decline a proposal (narrowing the
-  agent's list is the one way, ADR-051's proposals page the place for a "decline"), and a re-check that fails
-  at apply writes no ledger entry.
+  proposal whose diff is gone each fail a test. Still open: a re-check that fails at apply writes no ledger entry.
+  (A person declining a proposal, open here before, is ADR-051's Decline amendment, built 2026-11-10.)
 
 ## ADR-054 — Touchpad gestures in the compositor, not a gesture daemon
 - **Status:** accepted and built, 2026-11-10; on the laptop since change #73, the owner: "the touchpad is working great". Asked for (the owner: "three finger swipe to see windows and down to see
@@ -2303,7 +3475,7 @@ content at the next), and a proposal must be judged on what it does, not on what
   4. Three fingers left and right do nothing: four fingers switch workspaces, unchanged.
   5. **Off by default, behind a gate** (the owner, 2026-11-10: "`desktop custom compile true` is required to
      turn on anything custom in cosmic"). A patched package is not in NixOS's cache, so a machine with it
-     compiles it, at almost every update: the weekly bump moves `nixpkgs-cosmic`, and with it something
+     compiles it, at almost every update: the weekly bump moves `nixpkgs`, and with it something
      cosmic-comp is built from. That is against ADR-023 for everyone who did not ask for it. So
      `torq desktop customCompile` (off) allows any of TorqOS's changes to COSMIC, and each is its own setting
      besides, here `torq desktop touchpadGestures` (off); a feature without the gate is refused at commit,
@@ -2324,3 +3496,1207 @@ content at the next), and a proposal must be judged on what it does, not on what
   opens the window switcher instead of closing it. The window switcher (`cosmic-launcher alt-tab`) picks a
   window when Super is let go; started from a gesture, with none held, how it behaves is to be seen on the laptop.
   A pinch that is then cancelled has still opened the app library.
+
+## ADR-055 — The machine's agent is the person's coding tool; TorqOS is the system around it
+- **Status:** accepted, 2026-11-15 (the owner). Reverses ADR-051 5's last sentence ("A tool never becomes
+  the machine's agent") and ADR-051 9 ("TorqOS is the harness" as a loop of its own); ADR-042's doctor mode
+  and session trust go with it. Being built: `docs/HARNESS-AS-A-SYSTEM.md` is the plan and says what is done.
+- **Context:** ADR-051 made TorqOS's own loop (`torq-doctor`, six read-only tools and a proposal) the agent
+  in every part of the desktop, and Claude Code a tool the person starts in a folder. The first real model
+  asked on the laptop (2026-11-15) showed the cost: the desktop's agent was a small doctor, and the capable
+  one sat beside it, unused by the system. The owner: "I wanted Claude Code to be the agent … anywhere in
+  the system if I use AI it is defaulting to that Torq Agent, which IS Claude Code or Codex or Kimi Code,
+  whatever the user sets up", and of TorqOS's loop, "it damn well better be the best in the world to justify
+  losing Claude Code". It cannot be, and what TorqOS has that no engine has is not a loop: it is the account,
+  the sandbox, the broker, the ledger and secrets.
+- **Decision:**
+  1. **The engine is a setting** (`torq agent engine`): Claude Code first, opencode second. Every AI entry
+     point of TorqOS reaches it. TorqOS writes no agent loop, prompt or model client.
+  2. **The fence is unchanged**: the engine runs as `torq-agent-<person>`, in `torq agent run`'s sandbox, and
+     can only propose a change to the system (ADR-035, ADR-041). One account per person: `torq-resident-<person>`
+     goes.
+  3. **A bridge, not a loop**: the agent's service runs the engine as one long-lived session and passes
+     questions and answers between it and the person's programs. It decides nothing and holds no credential.
+  4. **A model proxy on this machine** carries every request the engine makes to its model and records it:
+     the audit of AI on the machine (the owner: "full audit control of AI through a TorqOS proxy"). It
+     relays bytes unchanged; with an API key it adds the key (a TorqOS secret, ADR-052), with a subscription
+     it passes the person's token through and never keeps it.
+  5. **Every proposal from the engine is asked, one by one.** Session trust rested on the broker seeing all
+     the old loop read; it is removed with the loop. It may return, decided from what the proxy saw: its own
+     ADR then.
+  6. **Anthropic's terms are respected by construction** (the four rules in the plan): TorqOS never ships
+     Claude Code, never stores a subscription's token, restricts no way of signing in, and runs nothing on a
+     subscription that the person did not ask for.
+- **Consequences:** `torq doctor`, `torq agent propose`, `torq agent doctor …` and the local model's unit
+  are removed (a local model returns as opencode's provider). A machine with no engine installed has no
+  agent. What the engine reads on its own (the web, files) is seen by the proxy, not by the broker. The
+  model's key in a root-only file (`apiKeyFile`) is replaced by a secret. KNOWN-GAPS 6zzk (one key for every
+  agent) closes with it.
+- **Not decided here:** a person's own Claude Code, outside the fence; other engines; the larger desktop
+  ideas listed at the end of the plan.
+- **As built, phase 1 (2026-11-15, `work/harness`):**
+  1. *The unit runs as the agent account.* `torq-agent@<person>.service` is `User=torq-agent-<person>`, and the
+     bridge starts the engine as its own child, in a process group of its own. The sandbox is the unit's:
+     every home and runtime directory out of reach, a private /tmp, no privilege, no capability, the system
+     read-only but the agent's home and what the service keeps, nothing delegated. Against the old unit:
+     `MemoryDenyWriteExecute` is off (Claude Code 2.1.316 itself runs with it, tried 2026-11-15, but Node 24
+     crashes with it, and the engine runs a developer's programs) and `RemoveIPC` is off (it
+     would take away the IPC objects of a `torq agent run` session of the same account); `torq agent run`
+     never had either. The unit has a /dev/shm of its own, and the engine's PATH has none of the set-id wrappers
+     (the fix round of 2026-11-15). The broker takes whatever comes from this account for a coding tool's:
+     tainted.
+  2. *Stop ends the engine's process; the conversation is continued.* The engine's process group is killed
+     and the unit swept, so nothing it started outlives it; the next question starts it again with `--resume
+     <its session>`. Tried with Claude Code 2.1.316: a conversation killed in the middle of an answer was
+     continued, with what came before. The engine's own way to interrupt (a control request on its input) was
+     not chosen: it leaves whether everything stopped to the engine.
+  3. *A restart continues too.* The service keeps the engine's name for the conversation, its count and its
+     number, and nothing of what was said (`/var/lib/torq-agent-memory/<person>`).
+  4. *A proposal is recognised by TorqOS's own word.* `torq-mcp` writes "proposal #<n>" on the second line
+     of what `propose_change` returns; the bridge reads the number there, for a tool use it saw asked for
+     (`agent/src/mcp.rs`, `proposals_told`, beside the code that writes it).
+  5. *Not signed in* is the engine's own word (`"error":"authentication_failed"` on its answer, seen with an
+     empty home), said to the person as "not signed in", with what to type (`claude`, then /login; `torq agent
+     run -- claude` where `claude` is not a command) and that it is an administrator's command.
+  6. *`claude`, typed plainly, is the fenced one* (`torq.agent.plainCommand`, on by default where Claude Code
+     is installed for the agents): `torq agent run --share <the folder you are in> -- claude …`. This amends
+     ADR-051 5's "no short form".
+     Since the fix round of 2026-11-15 the command is `torq agent claude`, one a person could type: where the
+     folder is never shared (the home itself, outside it, a hidden folder of it) it shares nothing, says so
+     in one line, and runs Claude Code in the agent's own folder. `torq agent run --share` refuses a hidden
+     folder directly under the home, and anything inside one: keys and settings live there.
+  7. *Forget deletes the engine's record of the conversation* (the fix round of 2026-11-15). The bridge knows
+     the engine's name for the conversation; after ending the engine it deletes that conversation's files
+     from the agent's home (`engine.rs`, `erase`: Claude Code's layout as seen with 2.1.316), opening every
+     folder as a folder and never through a link. "Forgotten" was not true before: the record stayed.
+  8. *Instructions for your agent* (the owner, 2026-11-15; the controller's design). The text is the
+     person's, in the person's home (`~/.config/torq/agent-instructions.md`, at most 16 KiB), so the agent
+     cannot rewrite its own instructions. The person's programs read it and send it with each Ask (a field
+     of the socket's request); the bridge starts the engine with it and, when a question brings another text,
+     ends the engine and starts it again continuing the conversation. `claude`, typed plainly, gives the
+     same text. **One thing in the design could not work as written and was changed:** Claude Code records
+     its prompt at a conversation's first question and `--resume` sends that record whatever a later start
+     passes (seen by hand: a conversation begun with one text and continued with another still had the
+     first). `--system-prompt-snapshot off` makes it take the new text (seen by hand). So the bridge keeps a
+     mark of the text a conversation began with and gives that option exactly when the text is another; a
+     conversation whose text never changed is started as before. Rejected: always giving the option (it is
+     described as a developer's option, so its use is kept to where nothing else works, and the record is
+     what keeps a long conversation's prompt the same from question to question); telling the person to
+     Forget to make a change take effect (the conversation would be lost for a change of wording).
+  9. *What a person is shown of a proposal is checked* (the fix round, S1): the number is the engine's word,
+     and `torq ask` now looks it up in the ledger before printing the command to apply it, as the window
+     did. The broker's own words for a coding tool's taint are no longer shown; the person reads "Your
+     agent's proposals always wait for you to read and approve them."
+- **As built, phase 2 (2026-11-16, `work/harness-p2`): TorqOS's own loop is removed.**
+  1. *What is gone.* `torq-doctor` (its loop, prompts, model client, its notes of its sessions), `torq doctor`,
+     `torq agent propose`; `modules/ai.nix` with every setting under `torq agent doctor` and `torq agent model`
+     and the local model's service; the account `torq-resident-<person>` and the broker's map of them; the
+     broker's resident rule (the control group read through the peer's pidfd, `--resident`, the model judged for
+     whether another account could stand in for it); session trust (`request system agent trust`, `trust-grant`,
+     `trust-revoke`, `trust`, the apply with no person there); the socket event that said a proposal was tainted;
+     the reserved unit name `torq-agent-key@…`.
+  2. *Every session of an agent's is marked from its start, and every proposal waits.* The broker cannot see
+     what a program run as an agent reads, and no program is believed any more: a session's record begins
+     `tainted`, with `agent-program` as why; what torq-mcp reports reading is added. An agent's proposal is
+     marked whatever session it names. An apply needs the person's word that they looked, as before; a `commit
+     at` refuses it, as before. Nothing was loosened: where the old rule made a session clean, there is none now,
+     and a record of a clean session kept from before is read as tainted.
+  3. *The ledger's `tainted` stays, and old ledgers verify.* An entry's fields cannot change (ADR-044: the
+     ledger's bytes), so the field keeps its name; to a person it is said as where a change came from ("your
+     agent proposed this", "proposed by an agent", "made from untrusted text"). The words only the old loop wrote
+     (`covers: proposals`, `data.trust`, `data.resident`, `not-the-resident-agent`, the model's words, callers
+     named `torq-resident-<person>`) are read as they were written and verified with the chain; a fixture written
+     by the old broker holds that (`wire/tests/fixtures/before-phase-2.jsonl`). A grant of trust in proposals
+     left on a ledger is honoured by nothing. Rejected: writing `trust_expired` for such a grant (it would need
+     the broker to keep a notion of what it no longer does).
+  4. *The settings that went are refused by name.* `torq.agent.doctor` and `torq.agent.model` are each one
+     removed option (in the way of `lib.mkRemovedOptionModule`; see 7d), so a configuration that still sets anything under them is
+     told what to delete at `commit check` and at the build, not that NixOS knows no such option. The journal's
+     setting, which was doctor mode's and is the agents', is `torq agent journal` (not carried over: off unless
+     set again). `torq.agent.doctor.package` is `torq.agent.package`.
+  5. *Secrets were not touched by this, and were affected*: their rules distinguished a clean session from a
+     tainted one, and no agent has a clean one now. Decided since, and built: ADR-052's amendment of
+     2026-11-16 (two words for when a person is asked, one kind of grant).
+  6. *Session trust may return* (5 of the decision), decided from what the model proxy saw: its own ADR then.
+     Nothing is kept in the tree for it.
+  7. *The fix round after an independent review* (2026-11-16). (a) *An agent's proposal is an agent's by who
+     proposed it, not by its mark*: one an older broker recorded unmarked and that still waits is applied only
+     with the person's word that they read it, is refused by a `commit at`, and is shown with where it comes
+     from (`read_first`; torqcli follows the same rule). The `commit at`'s own refusal of what could cut the
+     machine off went with it: only an agent's proposal records that, and every one is refused before. (b) *A
+     standing grant of trust in proposals no longer stops an adoption.* A new machine refuses a repository
+     whose ledger has a grant to an agent still standing; a grant from before phase 2 that covers proposals
+     is now read as none, so such a repository is adopted where it was refused before. That is nil in effect:
+     the grant is honoured by nothing on the new machine (there is no code that applies under one), so
+     nothing is carried out for anyone; refusing would only lock out a repository whose one fault is its
+     history. (c) *Whose agent*: "Your agent proposed this" is said only to the person the agent works for
+     (the entry's `agent_for`); anyone else reads "<person>'s agent proposed this". (d) *The removed settings'
+     words* are our own module's (`removed` in `modules/agent.nix`, NixOS's `mkRemovedOptionModule` reworded):
+     what to type first, the file named, only what is set, and the journal's new setting said only where the
+     journal was on and as a second commit after the update (the older torqcli does not know it). torqcli's
+     `delete` takes a setting the system no longer knows out of the files that hold it, so the same line
+     works before and after the update. (e) `torq doctor` and `torq agent propose` say in one line that they
+     were removed and what to use.
+
+## ADR-056 — An agent's proposal is checked by the broker's checker
+- **Status:** accepted and built, 2026-11-16, on `work/harness-p2` (what was run is in
+  `docs/HARNESS-AS-A-SYSTEM.md`). Found on the owner's laptop the same day, with the real Claude Code.
+- **Context:** An agent's proposal was torqcli's commit run as the agent's account, and a commit evaluates
+  the changed configuration first (`nix eval`). The Nix daemon refuses an agent's account by design
+  (`nix.settings.allowed-users` is root and the administrators; the audit of 2026-11-06, row 47): "cannot
+  open connection to remote store 'daemon' … Connection reset by peer". So on a real machine no agent could
+  propose anything. No test saw it: no VM evaluated a real configuration (KNOWN-GAPS 6zn), the unit tests
+  use a stand-in evaluator, and the VM tests' proposals went to the broker's socket directly. The check
+  itself is worth keeping: without it a person is shown, and may approve, a change that then fails to build.
+  Letting the agent's account reach the daemon would give it what the fence exists to withhold (an allowed
+  client can have the daemon build what it describes).
+- **Decision:**
+  1. **The agent stays refused at the daemon, and its torqcli evaluates nothing.** As an agent, `commit`
+     proposes at once and prints what the broker's check found; `commit check` says in one plain sentence
+     that an agent's change is checked when it is proposed; the package search (`show packages <words>`,
+     which asks the daemon) answers an agent from the names torqcli already has, and says it is by name
+     only. A raw Nix or daemon error is never the agent's answer.
+  2. **The broker has the change checked before it records it; it does not evaluate it.** Root never reads
+     an agent's change as Nix and never unpacks it. After its own vetting has passed (the limits, the base,
+     the data files, the agent's list, the tiers: a change the policy refuses never reaches the checker), the
+     broker writes the scratch index it vetted (HEAD with the diff applied) as a git tree (`git write-tree`)
+     and passes the checker that tree's id, 40 lowercase hex digits, and nothing else. It is byte for byte
+     the tree applying the proposal commits.
+  3. **The checker is torqcli itself**, `torq --check-tree <tree id>` (`cli/src/checktree.rs`): the tree
+     copied out of the config repo and evaluated once, with the same code that checks a person's commit; no
+     second evaluator, and none of it privileged. It prints one line, `{"ok":true,"warnings":[…]}` or
+     `{"ok":false,"why":"…"}`; what kept it from evaluating at all is no line and exit 2.
+  4. **It runs as a locked account of its own, `torq-check`, in a transient unit** (`torq-check.service`,
+     started with `systemd-run` as the rebuild's `torq-switch` is; the command is the broker's fixed setting
+     `check`, `torq.broker.checkCommand`): no capability and no way to one (`NoNewPrivileges`), the system
+     read-only, no home, no devices, a /tmp of its own for its HOME and scratch, no shared memory, no
+     credentials, not the broker's socket, no network (only Unix sockets: the daemon's), no namespaces, the
+     `@system-service` calls; `MemoryMax=3G` with no swap, 64 tasks, 300 seconds, lowest priority, no core.
+     What it can read is the world-readable system, the store and the config repo: nothing an agent's
+     account cannot read, so nothing in its answer tells an agent what it could not have read itself.
+  5. **`torq-check` may talk to the Nix daemon: the one deliberate change to who may.** The daemon decides
+     by the account, so the checker's is in `allowed-users`, never `trusted-users` (asserted: by its name,
+     by its group `@torq-check`, or as `*`). It has no group but its own, no home, no shell, a locked
+     password and no SSH key: each set by `modules/broker.nix` and asserted, not left to what NixOS gives a
+     system account (`tests/agent-assertions.nix` has each case). Nothing runs as it but the broker's
+     check. What this gives, said plainly: an allowed, untrusted client can add files to the store, write
+     derivations, and ask the daemon to build any derivation it can describe; it cannot write a store path
+     of its choosing, change the daemon's settings or alter what is there. What reaches the checker is an
+     agent's change, which is JSON data the policy admitted (the person's package names, values in the
+     subtrees the owner listed). **With the default list, that data names no derivation of the agent's
+     choosing and writes none**: a person's packages are names from the machine's own nixpkgs, which
+     `modules/packages.nix` restricts. That is the bound, and it is the policy's, not the daemon's.
+     **It is not a property of data as such** (corrected 2026-11-16, after review; the first text said an
+     agent's data "cannot describe a derivation" and that evaluation "builds none of it", which is too
+     strong). A setting whose type is a package takes a name and resolves it anywhere in nixpkgs
+     (`modules/nixos-settings.nix` `package`: `attrByPath`, at any depth), so an owner who lists such a
+     setting in `torq.agent.mayPropose.settings` lets the agent name any nixpkgs attribute to be
+     evaluated; one who lists a subtree whose values become a derivation's script (`systemd.services`,
+     say) lets the agent's data into what is written to the store as a derivation. And evaluation can
+     build: import-from-derivation stays on (`allow-import-from-derivation = false` cannot be set, because
+     TorqOS's own `modules/host.nix` reads tzdata while it evaluates; measured: with it the machine's own
+     configuration fails), so an evaluation that reads a derivation's output has the daemon build it, and
+     such a build is outside the unit's limits (it runs as the daemon's builders, with the daemon's
+     network and no time or memory limit of the unit's). `substitute = false` is the client's own setting.
+     So: not reachable with the default list; an owner who widens the list widens what is evaluated, and
+     possibly built, before any person has seen it (KNOWN-GAPS 6zzw). Applying is still the person's.
+  6. **Three outcomes.** *Valid*: recorded, with `check: { tree, result: "valid", warnings }` in the
+     entry. *Not valid*: refused and ledgered as every refusal of an agent's is, one clean line back
+     ("refused: with this change the configuration is not valid: "nosuch" isn't a package."). *Could not be
+     checked* (no checker, it did not start, no answer in time, anything but the one line, or the check
+     could not be made on this machine right now): recorded, with `check: { tree, result: "not checked",
+     why }`, and both are told, the agent in torqcli's answer ("It could not be checked first (…): it may
+     fail when applied.") and the person before applying and on the Proposals page ("TorqOS could not check
+     this change beforehand (…): if it is not valid, applying it fails and changes nothing."). **Not valid
+     only if the same checker, asked in the same check, finds the configuration as it is valid**: where
+     checking cannot work (the account kept from the daemon, a `path:` source under /home that the unit
+     cannot see and the store does not hold, a daemon that is down, a full disk) every proposal would
+     otherwise be refused; it degrades to "not checked", in the words "the check could not be made on this
+     machine right now" (not "this machine's configuration … does not pass the check either", which read
+     as a broken machine). **Nothing of an earlier check is kept** (amended 2026-11-16, after review). The
+     first version kept that a commit's configuration was valid (`check-base` in the state folder) and did
+     not ask again for that commit; then one legitimate refusal, followed by a daemon restart, a full disk
+     or a missing source, made every proposal on that commit "refused: … not valid: cannot open
+     connection…", ledgered and counted against the agent's hourly refusals. Now every change found not
+     valid has the configuration as it is asked again: a refusal costs two evaluations, and they are
+     bounded as refusals are (7). A `check-base` file an earlier broker left in the state folder is
+     ignored: nothing reads it. **The checker itself gives no verdict for what is plainly not the
+     configuration's**: Nix ended by a signal, Nix not reaching its daemon or its store, no space, no
+     memory (`cli/src/nixerr.rs` `outside`). Nix exits 1 for these as for a wrong configuration, so only
+     its words tell them apart, and as little of them is read as will do: how Nix's own last error begins
+     (the daemon, the store) or how the system's words for a failed call end it, never a word inside the
+     message, where a configuration's own text can be quoted. What that misses is taken for the
+     configuration's, and the second evaluation above is what catches it. A person's own `commit` says
+     what it said before. The checker's exit status is never read by the broker: a unit killed for its
+     time or memory ends as any failure does.
+  7. **Locks and limits.** Vetted under the broker's lock; an agent that already has its refusals for the
+     hour (30) starts no check, so checks are bounded as refusals are (and waiting proposals by 20); the
+     lock is let go; the check runs under a lock of its own (`check.lock`: one at a time; another proposal
+     waits 30 seconds for its turn, then is told "another proposal is being checked: try again shortly",
+     which is busy, not a refusal, and ledgers nothing). Each run of the checker is waited for 320 seconds
+     (the unit stops itself at 300): the change, and, only if it is found not valid, the configuration as
+     it is, with a time of its own, so that a change slow to fail is not taken for one that could not be
+     checked. A check is so at most 30 + 2 × 320 seconds. The broker's lock is taken again, everything is
+     vetted again from scratch, and the tree must be the same one (a configuration that moved meanwhile is
+     refused as stale, as before). The broker reads at most 64 KiB of the checker's output, parses it
+     strictly, keeps at most 8 warnings, cuts every string at 300 characters and replaces with `?` every
+     control character and every character that hides or reorders text (bidirectional controls,
+     zero-width and other invisible characters: torq-wire's one table, `clean::hidden`, which torqcli's
+     and the broker's own printing now share). `--check-cmd` is one of the arguments no caller of the
+     socket may send. A unit left over by a broker that died is stopped before the next check starts,
+     which only the holder of `check.lock` does.
+- **Considered and not chosen:** *the agent's account in `allowed-users`* (the fence, given up); *the broker
+  evaluating as root* (agent-influenced Nix evaluated by root, and the broker stops being small); *a private
+  store for the checker, seeded with what an evaluation reads* (no daemon at all, which is cleaner: 491 MB
+  for each machine and a seeding step at every change of the lock, measured; revisit if the daemon's reach
+  proves too wide); *no check for an agent's proposals* (a person approves what cannot build; the build
+  fails and nothing changes, so it is safe, and it is what "not checked" still means).
+- **Consequences:** an agent's proposal takes as long as an evaluation (about 17 seconds on the check host,
+  a gigabyte of memory at its peak), and one that is refused as not valid takes two; torq-mcp gives a
+  proposal 12 minutes (more than the broker's 30 + 2 × 320 seconds). A proposal applied on a
+  configuration that has moved since (ADR-053) was checked on the one it was prepared on: its entry names
+  the tree. Each check leaves the copy of the config repo and the system's derivations in the store, as a
+  person's commit does, for the garbage collector. A person's own commit is checked as before, by their own
+  torqcli; one who is no administrator is refused at the daemon as an agent is (open, below).
+- **Open:** a person who is not an administrator cannot commit their own packages on a real machine for the
+  same reason (their torqcli's `nix eval` is refused): not changed here, on the open list (KNOWN-GAPS 6zzv).
+
+## ADR-057 — The model proxy, its record, and the agents' closed network
+- **Status:** accepted and built, 2026-11-16 (on `main` since its full check passed at ac18d2b, 2026-11-17; the first half of phase 3 of
+  `docs/HARNESS-AS-A-SYSTEM.md`, which says what was run). Not built here: showing the record (`show system
+  agent activity`, the page in TorqOS Settings), which is the second half: built since, amendment (4) below.
+- **Context:** The machine's agent is the person's coding tool (ADR-055). It runs fenced: its own account,
+  a sandbox, proposals only. Two things the fence did not have. Nobody could see what an agent asked its
+  model or what it had read when it asked, and the agent's account had the whole network: anything it could
+  read it could send anywhere, and Claude Code's claude.ai connectors (tools that run at Anthropic and act in
+  a person's accounts, such as Gmail) reached it without TorqOS seeing them. Measured on the check host with
+  Claude Code 2.1.316: a subscription sign-in works through a local address named by `ANTHROPIC_BASE_URL`,
+  only requests for the model's messages go there, the answer comes back compressed (gzip) as a stream,
+  and with every other connection refused an ordinary question is still answered.
+- **Decision:**
+  1. **`torq-model-proxy`, a small service with a locked account of its own** (`proxy/`,
+     `modules/model-proxy.nix`), wherever a person has an agent account. It listens on 127.0.0.1, port
+     7801, and nowhere else (it refuses to serve any other address). **What holds the port is systemd**, not
+     the proxy: a socket unit (`torq-model-proxy.socket`) opens it from early boot and hands it to the proxy,
+     which never binds a port itself (`listenfd`; the proxy refuses to start without that socket, or with
+     one on any other address). 7801 is an unprivileged port, and found free (the proxy not started yet,
+     crashed, restarting) any account could listen there, and would be sent the agents' requests, the
+     person's sign-in with them. The socket stays open across the proxy's restarts, the proxy is never given
+     up on (no start limit, which would fail the socket), and the fence and every agent's service are bound
+     to the socket (`BindsTo`): the socket stopped or failed, nothing runs as an agent, and none starts while
+     another account holds the port. A port below 1024 with a capability for the proxy was the alternative:
+     it leaves no gap only while nothing lowers `net.ipv4.ip_unprivileged_port_start`, and gives the proxy a
+     capability; this way it has none. (Found by the controller's review, 2026-11-17.) Its account is held as the checker's is
+     (ADR-056): a system account alone in its own group, no password, shell, home or SSH key, each asserted
+     (`tests/agent-assertions.nix`). Its unit can write the record and nothing else.
+  2. **A request to the model is passed on as it came.** Whatever arrives that is not a request for a site
+     (below) is sent to `https://api.anthropic.com`, a constant of the program and no setting, over TLS
+     checked against the machine's own list of authorities (`/etc/ssl/certs/ca-certificates.crt`; an empty
+     list is refused, not taken as "everyone"). The request line, every header and the body go as they came,
+     and the answer comes back piece by piece as the service writes it, never held to its end. Three things
+     are not passed, because HTTP says they belong to one connection and not to the request: the headers
+     named in RFC 9110 7.6.1 (`connection`, `keep-alive`, `proxy-*`, `te`, `trailer`, `transfer-encoding`,
+     `upgrade`), in both directions; and `host` is the service's own name instead of the proxy's address.
+     `Authorization`, `x-api-key`, `anthropic-version`, `anthropic-beta` and cookies pass untouched. The
+     proxy keeps no credential, logs none and puts none in an error: it never reads their values.
+  3. **HTTP and TLS are not written here.** hyper (HTTP/1.1, server and client) and rustls with the *ring*
+     provider, through tokio. Why not hand-parsing as the secrets daemon does (which gives each request to
+     `curl`): this proxy must stream both ways, keep a connection for several requests and carry `CONNECT`,
+     and a mistake in framing here is a request smuggled past the record. Why hyper and rustls: both are
+     maintained, widely used and memory-safe, and need no C library but *ring*'s arithmetic. The cost is 72
+     crates in the lock file where the other TorqOS daemons have a handful; each is fetched by its checksum
+     (`cargoLock.lockFile`), so the build works in the Nix sandbox. One connection to the service is made
+     for each request and closed after it: simple to reason about, a TLS handshake slower than reuse.
+  4. **Who is calling is the kernel's word.** One port for every agent, and for each connection the proxy
+     reads the kernel's table of TCP connections (`/proc/net/tcp`, and `tcp6` for a program that came from
+     an IPv6 socket) and takes the uid of the socket at the other end, as the broker does for the secrets
+     daemon (ADR-052). That uid must be an agent account's by the proxy's settings and `/etc/passwd` (a
+     system account named `torq-agent-<person>`, never root): the person is that account's. Anyone else,
+     root and the person themselves included, is answered "this is the way out for the agents' accounts"
+     and nothing is passed on or recorded. No header says who is asking. *Departure from the first design*
+     (a port for each agent, and firewall rules deciding who reaches which): with those, who a request is
+     recorded as would rest on the packet filter being loaded and right; this way it rests on the proxy
+     alone, the filter is only the fence (6), and one address serves every agent, so Claude Code's settings
+     are one file.
+  5. **The record** (`wire/src/activity.rs` is its definition, shared with torqcli): for each request the
+     agent's account and person, the time and how long it took, the engine's conversation
+     (`x-claude-code-session-id`) and its helpers (`x-claude-code-agent-id`, `x-claude-code-parent-agent-id`:
+     phase 6 needs them), the method and path (never the part after `?`), the model, how it ended and the
+     service's status, the bytes each way, the tokens the service counted (input, read from and written to
+     its cache, output), why the model stopped, and **what was new**: every part of each message after the
+     model's last one (the person's question, or each tool's result with the tool's name, found from the
+     call it answers), and from the answer its text and each tool call's name and input. Only requests for
+     the model's messages (`POST /v1/messages…`) are read; anything else asked of the service is one line
+     that says what, when and how much. And one line for each site asked for (below). The answer is read as
+     it passes, gzip undone where the service used it; another compression is passed on and said to be
+     unread. **Bounded, each bound a named constant:** 8 KiB of each text, 48 things from each side of a
+     request, 16 MiB of a request and 8 MiB of an answer read, 8 MiB a file, 256 MiB a person (the oldest
+     files removed first, each removal a line), 64 requests at once for each agent. Where a bound cuts, the
+     line says so (`cut_from`, `left_out`, `unread`).
+     **Where:** `/var/lib/torq-model-proxy/<person>/<UTC day>.<part>.jsonl`, one line of JSON each
+     (`{"v":1,"kind":"request"|"connect"|"removed"|"lost",…}`), oldest first, a new part when a file is
+     full. The folders are the proxy's; the person reads theirs by an access rule for them alone (their
+     own group is everyone's), so torqcli reads it as the person, with no service asked. No other person
+     reads it and no agent's account reads or writes it.
+     **It is not in the broker's ledger and is not tamper-evident:** it is too large for the ledger, nothing
+     chains its lines, and root and the proxy's own account can change or remove it (KNOWN-GAPS 6zzx).
+     **If it cannot be written** (a full disk, a missing folder) nothing more is passed on for that person's
+     agent until it can; the lines lost are the requests under way at that moment, and are counted.
+  6. **An agent's account reaches the proxy and nothing else.** A table of its own in the kernel's packet
+     filter (`inet torq_agents`, loaded by `torq-agent-network.service`), by the account a socket belongs
+     to: a packet of an agent's is let through to 127.0.0.1 on the proxy's port (and the secrets daemon's,
+     ADR-052, which names its caller the same way and asks the person) and refused otherwise: any other
+     address, IPv4 or IPv6, another port of this machine, UDP, DNS. Nothing reaches a program an agent
+     leaves listening either. Other accounts' packets are not judged at all. DNS is closed in the other
+     ways a name can be asked too: nscd and systemd-resolved's own sockets are hidden where an agent runs,
+     and the system bus refuses an agent's account at systemd-resolved. **Nothing runs as an agent while the
+     fence is not up:** the agent's service requires its unit (starting the service puts the fence up; where
+     it cannot be put up the service does not start; taking it down stops the service), and `torq agent run`
+     refuses.
+  7. **The proxy is also the agents' way to a site**, as an HTTPS proxy (`CONNECT`, port 443 only). Allowed:
+     (a) signing in to the engine's service and renewing the sign-in (`platform.claude.com`); (b) the
+     owner's list, `torq agent network hosts` (a name, or `*.name`); (c) every site where the owner turns
+     on `torq agent network web` (off by default; its description says what it costs). Each site asked for
+     is a line of the record, allowed or refused; a refusal answers in words that name the setting. What
+     passes to an allowed site is encrypted between the agent and the site: carried, not seen. The proxy
+     never connects to this machine itself, and to an address of a private network only where the owner
+     listed the site by name: "the web" is the internet, not the network the machine sits on. **The model's
+     own service is refused as a site** unless the owner lists it by name, the web setting on or off: an
+     engine that lost its setting then fails in words instead of running unrecorded.
+  8. **Claude Code is told by settings its account cannot change, and only an agent sees them.** Claude Code
+     reads `/etc/claude-code/managed-settings.json` before every other settings file. TorqOS keeps that
+     file at `/etc/torq/claude-code/` and shows it as `/etc/claude-code` only inside an agent's sandbox: in
+     the agent's service (`BindReadOnlyPaths`) and under `torq agent run`, which `claude` typed plainly is.
+     A person's own Claude Code sees an `/etc/claude-code` with a note in it and no settings. The same
+     values are in the environment of every program run as an agent (`ANTHROPIC_BASE_URL`, `HTTPS_PROXY`,
+     `NO_PROXY`): the launcher sets them, and the bridge, which makes the engine's environment from
+     nothing, passes on those names and no other from its unit. Tried with the real Claude Code: the managed file's values were used although the
+     environment named another address. **This is advice; 6 and 7 are the enforcement:** a program that
+     ignores it reaches nothing.
+  9. **No agent can change any of it.** The settings are `torq.*`, which is never an agent's to propose
+     (the broker's rule, with a test for these names); `torq.modelProxy.*` is not the configuration
+     tree's at all (`modules/settings-fence.nix`).
+  10. **Anthropic's terms** (the four rules of `docs/HARNESS-AS-A-SYSTEM.md`): TorqOS ships no Claude Code;
+      the sign-in is the person's own, passed through and never kept; and no way of signing in is removed
+      by design (`platform.claude.com` is always allowed). One thing is not known: see Open.
+- **Considered and not chosen:** *a network namespace for the agent* (closed by construction, and its own
+  loopback for the agent's own servers; but TorqOS's tools read the machine's interfaces as the agent, and
+  would see an empty network); *decrypting what goes to a site* (a certificate authority of TorqOS's in the
+  agent's account: the record would hold everything, and TorqOS would stand between a person and every
+  site); *`/etc/claude-code/managed-settings.json` for the machine* (it would manage a person's own Claude
+  Code); *the record in the ledger* (its size); *a fingerprint of the credential in the record, to tell
+  accounts apart* (a value made from a credential is still one kept).
+- **Consequences:** Claude Code's claude.ai connectors do not work in an agent's account unless the owner
+  lists `api.anthropic.com` and `mcp-proxy.anthropic.com`, and the first of those is also a way to the model
+  past the record. A program run as an agent that does not use `HTTPS_PROXY`, or needs anything but HTTPS on
+  port 443 (git over SSH, plain HTTP), does not reach the network. An agent cannot reach a server it
+  started itself on this machine (KNOWN-GAPS 6zzx). Each question of Claude Code's leaves a dozen refused
+  lines in the record (its own calls past the base address, its usage reports). The record holds what the
+  agent read: it is as private as the person's files.
+- **Open:** whether signing in from inside the fence completes. The sign-in's exchange and renewal go to
+  `platform.claude.com`, which is allowed; the binary also names addresses at `api.anthropic.com` it asks
+  after a sign-in, which are refused. A signed-in Claude Code answers with those refused (measured); a first
+  sign-in could not be tried without the owner's own account. If it does not complete, rule 3 of the terms
+  is touched, and the owner decides how it is opened (KNOWN-GAPS 6zzx).
+- **Amended 2026-11-17, after the controller's and an independent security reader's review (1 and 2), and again the same day (3).**
+  1. *The port is systemd's* (the controller's finding): see 1 above. Built: `torq-model-proxy.socket`.
+  2. *A caller is named only from the one connection with its ports, from 127.0.0.1 exactly* (the reader's
+     finding; it held for the secrets daemon on `main` too). Any account can bind another loopback address
+     (127.0.0.2) with the client port of a live connection of an agent's and connect to the same daemon: the
+     lookup went by the ports and found the agent's line. Now the proxy and the secrets daemon refuse a peer
+     that is not exactly 127.0.0.1; the proxy and the broker take a caller from the kernel's table only when
+     exactly one established connection has those two ports, whatever its addresses, and it is 127.0.0.1 at
+     both ends (two: no one; an agent whose port someone took at that moment is refused, not misnamed); and
+     the agents' chain lets their packets out only from 127.0.0.1.
+  3. *The rest of the reader's findings* (2026-11-17, `work/harness-p3`; what was run is in
+     `docs/HARNESS-AS-A-SYSTEM.md`):
+     - **polkit refuses every agent account everything** (`/etc/polkit-1/rules.d/00-torq-agents.rules`,
+       modules/agent.nix, read before any other rule, asserted). Under `torq agent run` the agent's processes
+       were in the person's login session, so polkit took them for the person at the machine: an agent could
+       turn on lingering for itself (a user manager, running units of its own outside both sandboxes and the
+       fence check, at every boot), power off or reboot, and change the network through NetworkManager. And
+       `torq agent run` now runs its program in **a scope of its own** (`systemd-run --scope`), out of the
+       person's session, in `torq-agents.slice`, which **the fence binds**: the fence stopped, by an
+       administrator or by a reload that failed, ends every program running as an agent at a terminal, as it
+       stops the agents' services (before, those went on with the network open). No agent account lingers
+       (`users.users.<agent>.linger = false`, NixOS takes a linger file away at each start; asserted
+       whether an engine is chosen or not).
+     - **The proxy reads nothing from a caller that is not an agent**: it looks the caller up as the
+       connection is taken, and anyone else is answered in one write and closed. **A request's head has 30
+       seconds** (`HEAD_WAIT`, hyper's timer; it was silently off), on a new connection and on one kept open
+       after an answer. **Connections are bounded**: 128 open at once for one agent, 2048 in all
+       (`MAX_CONNECTIONS_EACH`, `MAX_CONNECTIONS`, under the unit's 8192 open files); past either, refused in
+       words and closed. One memory budget across everything buffered is not built (KNOWN-GAPS 6zzx).
+     - **The record's parts go on past 999 in a day** (`1000`, `1001`, …), ordered by their number, not their
+       name: before, part 1000 was left uncounted and the next line wrapped to part 000, so the person's bound
+       removed the newest lines. A line's size is counted as written, escaped.
+     - **`torq agent run` allows the socket families the agent's service allows** (unix, IPv4, IPv6,
+       netlink), by a seccomp filter given to bubblewrap (`--seccomp`), made at build time with libseccomp
+       (`modules/agent-socket-families.c`); others are refused with `EAFNOSUPPORT`, as systemd's
+       `RestrictAddressFamilies` refuses them. The fence covers IPv4 and IPv6 only: a socket to the hypervisor
+       (AF_VSOCK), Bluetooth, TIPC or RDS was a way out past it. A transient unit with the property was the
+       alternative: it cannot keep the terminal and the shared directory's descriptor as `torq agent run`
+       does. **Neither the filter nor the agent's service allows io_uring** (`io_uring_setup`, `_enter`,
+       `_register`, refused with `EPERM`): its own operation makes a socket of any family without the
+       `socket` call that both filters judge, and systemd's `@system-service` allows it (found in the
+       controller's review of the fix round).
+     - **Under the web setting, more addresses are the machine's own network**: the machine's own addresses
+       and every network it is on directly (read from the kernel's tables at each connection, so a public
+       network a server sits on is not opened to the agents with the web), 198.18.0.0/15, fec0::/10,
+       64:ff9b:1::/48; 240.0.0.0/4 never; and an IPv6 address carrying an IPv4 one (NAT64's 64:ff9b::/96,
+       6to4's 2002::/16, the old `::a.b.c.d`) is judged by the address it carries. A site the owner lists by
+       name still reaches any of them but this machine's loopback.
+     - **With the web on, the model's service can be reached by its address, past the record**: said in the
+       `web` setting's description. The refusal of the model's name no longer tells the agent how an
+       administrator would open it.
+     - **The fence is judged by its table, not its unit**: before anything starts as an agent, the agent's
+       service (`ExecStartPre`, as root) and `torq agent run` check that table `inet torq_agents` is loaded,
+       that its rule names the account and that its chain refuses (`torq-agent-fence-check`). A `nft flush
+       ruleset` left the unit active and the accounts open. A reload of the fence that fails stops it.
+     - Found while doing these: **the kernel's table of connections can show one socket twice** when it changes
+       while being read (one test run in about forty, with many connections opening), and since the
+       amendment above a socket shown twice was taken for two connections, so an agent's request was refused
+       as no one's. The proxy and the broker now count each socket once (its addresses, uid and inode) and
+       read the table again where a socket was not found.
+- **Amended 2026-11-17 (4): the second half of phase 3**, on `work/harness-p3` (what was run is in
+  `docs/HARNESS-AS-A-SYSTEM.md`).
+  1. **`show system agent activity`** (`cli/src/agent/activity.rs`): the record read as the person, from their
+     own folder, with no service asked, through `torq_wire::activity`'s words. The files' names and their order
+     are torq-wire's too (`file_of`, `file_name`, `day_ok`; the proxy's own moved there), so the proxy and every
+     reader agree that part `1000` comes after `999`. Three views: **by day** (`show system agent activity`,
+     newest day first: each conversation a line, with when, its id's first eight characters, how many requests,
+     the tokens read, of them from the cache, and written, and the question it began with; then the sites asked
+     for that day, reached or refused, and why), **one day** (`… day <YYYY-MM-DD>`), and **one conversation in
+     order** (`… conversation <id, or its first characters>`: each question, each tool's name and what it
+     returned, each tool called and with what, each answer, what was cut or left out, how a request ended).
+     Times are UTC, as the record keeps them. Lines of kind `removed` and `lost`, and lines this TorqOS cannot
+     read, are said in plain words; a person with no record is told so in a sentence; an agent's account is
+     refused. **What the record holds is the agent's and its model's text, not TorqOS's**: it is cleaned of
+     terminal sequences and every line of it is shown under a `|`, so none of it passes for a line of torqcli's.
+     **A site is not tied to a conversation**: a `connect` line names no session, and a guess by the time would
+     be wrong where two conversations run at once (the service's and a terminal's); the day lists them.
+  2. **TorqOS Settings: Agent Activity**, a page of its own, also reached from the Agent page's **Activity**
+     button: the same reading from torqcli's library, no second parser. The newest 14 days, each conversation a
+     row with **Open**, which shows it as the command line prints it (its first 256 KiB; the rest is the
+     terminal's). And the Agent page says, in plain words, where Claude Code's claude.ai connectors run (at
+     Anthropic), that the agents' closed network closes them, that opening them means listing
+     `api.anthropic.com` and `mcp-proxy.anthropic.com`, and that the first also opens the model past the record
+     (`app::AGENT_CONNECTORS`; `user-docs/pages/guide/agent.md` says the same).
+  3. **A person's standing instructions reach Claude Code as a file** (ADR-055's bridge, and `claude` typed
+     plainly), no longer as `--append-system-prompt <text>`: every account of the machine reads a process's
+     command line, and sudo writes the whole command, instructions included, to the journal at each start.
+     Claude Code 2.1.316 takes `--append-system-prompt-file` (tried on the check host, 2026-11-17, with a
+     listener standing in for the model's service: the file's words were in the system prompt it sent; with a
+     person's own `--append-system-prompt` later on the line both are sent, the file's first). The service writes
+     them, under the line that says whose they are, to `instructions.md` in the agent's own state directory
+     (0600, never through a link, written anew before each start, removed where there are none). For `claude`
+     typed plainly, torqcli holds them in a file in memory (`memfd_create`) and hands its descriptor through sudo
+     (`-C`, as the shared folder's); the launcher checks it is a file of the person's, copies at most 32 KiB as
+     root into a tmpfs of the sandbox's own mount namespace (`/run/torq-agent-instructions/standing.md`, the
+     agent's, 0600, seen by no other process and gone when the program ends), and closes the descriptor before
+     anything runs as the agent. Claude Code is given that path.
+- **Amended 2026-11-17 (5): the security reader's second round** (of `0167349..be95753`, on `work/harness-p3`;
+  what was run is in `docs/HARNESS-AS-A-SYSTEM.md`).
+  1. **The record could be defeated by the engine that writes the requests.** It recorded only what came after
+     the model's last message, never the `system` field, other blocks by their kind, and it stopped silently at
+     a message that did not read. Now (`proxy/src/read.rs`, `torq_wire::activity`): the engine's instructions
+     (the `system` field and the engine's own messages) as `system` on every request, their length and SHA-256,
+     their words (8 KiB, like any text) where first sent in a conversation and wherever they change; a
+     `document` block's words where its source is text; a message that does not read said in `unread`, the
+     reading going on past it; and `rewritten` on a request whose messages before the model's last one are none
+     of the last 32 requests of the same conversation and helper, by fingerprints of each message (cache marks
+     left out), in the proxy's memory only. `show system agent activity` says it: "This request changed what came
+     before in the conversation", the instructions where they first appear and change, a document's words; a
+     day's line counts the requests that changed what came before. The line's format grows by optional fields and
+     one kind of item (`document`), so every earlier line reads as before; `VERSION` stays 1 (an older reader
+     counts a line with the new kind as unread). And it is said, in KNOWN-GAPS 6zzx and the guide, that the record
+     shows what the engine sent, and that a conversation's id, its helpers' and a day's question are the engine's
+     own labels. Not recorded: the tools the engine offers (KNOWN-GAPS 6zzx).
+  2. **A caller is named by one question of the kernel** (`torq_wire::peer`): `NETLINK_SOCK_DIAG` (inet_diag) asked
+     for the one socket with exactly a connection's two ends, 127.0.0.1 at both, established (the kernel's
+     lookup falls back to a listener, which is no one), through rustix with no unsafe code here; the proxy (its
+     unit allows `AF_NETLINK` for it) and the broker, for the secrets daemon, use the one implementation. Reading
+     `/proc/net/tcp` and `tcp6` cost as much as the table, up to three times, on the proxy's one thread: any
+     account could stall every caller by opening connections. And since the lookup is by both ends, a socket on
+     127.0.0.2 with an agent's ports no longer makes that agent's request no one's.
+  3. **One budget for what the record holds at once**: 512 MiB (`RECORD_BUDGET`, a quarter of the unit's
+     `MemoryMax`), counted in bytes by a semaphore, across every request body and every answer's unfinished part
+     of every agent. Past it, what comes is passed on unread, and the line says so in plain words.
+  4. **Abstract unix sockets and signals: Landlock's scopes** (`torq-agent-scope`, agent/src/scope, the `landlock`
+     crate). An agent shares the machine's network namespace, where every abstract socket is (Xwayland's on a
+     desktop). Everything run as an agent starts through it, in its service (before the bridge) and under `torq
+     agent run` (inside bubblewrap, before each program): `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` and
+     `LANDLOCK_SCOPE_SIGNAL`, a hard requirement, so on a kernel before Linux 6.12 (Landlock's sixth version)
+     nothing runs, and it says so. The service's `SystemCallFilter` allows the three calls it makes (`seccomp`,
+     `landlock_create_ruleset`, `landlock_restrict_self`), each of which only takes away from its caller. A small
+     program of our own was chosen over a systemd property (systemd has none for Landlock's scopes) and over
+     setting them in the bridge (the launcher's way needs the same program, so both ways are one).
+  5. **Avahi refused**: its bus name (`org.freedesktop.Avahi`) is denied to every agent account beside
+     systemd-resolved's, and `/run/avahi-daemon` hidden in both sandboxes. geoclue2 and NetworkManager's methods
+     that only read are named among the services not surveyed.
+  6. **No descriptor leaks into the sandbox**: the launcher's inner script closes every descriptor from 3 but the
+     shared folder's and the instructions' (which it closes itself after using them) before anything runs as the
+     agent: sudo keeps every descriptor below the `-C` torqcli gives it.
+  7. **`socketpair` of any family but unix is refused**, in the filter bubblewrap loads and, through
+     `torq-agent-scope --families`, the same filter in the agent's service: systemd's `RestrictAddressFamilies`
+     judges `socket()` only (its source, `seccomp_restrict_address_families`, adds rules for `SCMP_SYS(socket)`
+     alone).
+  8. **A refusal no longer tells the agent how to open the fence**: a site not listed, or an address of the
+     machine's own network, is answered that it is refused, that its person decides, and that the refusal is in
+     the person's record. The commands are in the person's view (a refused site's line in `show system agent
+     activity` names the one that allows it) and the guide.
+  9. **NAT64 under an operator's own prefix** is not known to the proxy (KNOWN-GAPS 6zzx); no code.
+  10. **`torq agent run` says when the fence ended it**: the launcher no longer `exec`s systemd-run; it waits
+      outside the program's scope, and where the program ended while the fence is down, it says that this is why.
+
+## ADR-058 — opencode as the second engine: a pinned baseline build, settings in its environment, its own server fenced, ACP
+- **Status:** built on `work/harness-p4`, 2026-11-17 (the first part of phase 4 of `docs/HARNESS-AS-A-SYSTEM.md`,
+  which says what was run); on `main` since its full check passed at 9625ac4, 2026-11-18. Not built here: a local model, a plain `opencode` command. The
+  API key as a TorqOS secret added by the proxy is ADR-059 (since 2026-11-18); decision 6's words are its now.
+- **Context:** ADR-055 makes the person's coding tool the machine's agent, Claude Code first, then opencode. opencode
+  1.15.10 (MIT) speaks the Agent Client Protocol (`opencode acp`: JSON-RPC 2.0 on its standard streams), takes its
+  settings from several places (its source, config/config.ts: the account's files, the project's, then
+  `OPENCODE_CONFIG_CONTENT`, then `/etc/opencode` for every account), and with Anthropic needs an API key. Found
+  on the way: nixpkgs' build does not start on the check host (SIGILL: bun built for AVX2); `opencode acp` opens an
+  HTTP server of its own on 127.0.0.1 with no password unless `OPENCODE_SERVER_PASSWORD` is set, and drives itself
+  through it over TCP — which the agents' fence (ADR-057) refuses, so behind the fence it could not even begin a
+  conversation ("No models available", seen in a network namespace with the fence's rules); and when the model
+  refuses it (a 401) it ends the question as answered, with nothing said and no word used.
+- **Decision:**
+  1. **A pinned build of upstream's "baseline" release** (`opencode/package.nix`): `opencode-linux-x64-baseline.tar.gz`
+     of v1.15.10 by its hash, its interpreter set to the system's glibc, never stripped (the program is bun with
+     opencode's code at its end), ripgrep on its PATH (else it downloads one). It runs on any x86_64 processor;
+     its build checks `--version`. x86_64 only (asserted). MIT, brought into the free check by name.
+  2. **`torq agent tools opencode`, `torq agent engine opencode`.** Installed in the agent accounts' profiles. The
+     bridge runs it as it runs Claude Code: one long-lived process for the conversation, as the agent, in the same
+     unit and fence. No plain `opencode` command (`torq agent run --share <folder> -- opencode`): the plain
+     `claude` command's rules (instructions by a file, sharing the folder) would need a second launcher path, and
+     nothing yet asks for it.
+  3. **Its settings are TorqOS's and in its environment** (`OPENCODE_CONFIG_CONTENT`), in the agent's service
+     and the launcher of `torq agent run`, never `/etc/opencode`, which would change every person's own opencode:
+     Anthropic as its one provider, at the model proxy's address (`/v1`), with a placeholder key that is plainly not
+     one; nothing shared, no self-update; torq-mcp as a local MCP server named `torqos`; permissions allowed where
+     opencode's defaults would ask (it runs unattended, as Claude Code with bypassPermissions: the fence is the
+     sandbox and the broker); in the service, the person's standing instructions by their file (`instructions`).
+     The network switches, each judged: models.dev, self-update, sharing, LSP downloads, Claude Code's files and
+     outside plugins are off; `OPENCODE_DISABLE_EMBEDDED_WEB_UI` is *not* set (without its own web interface its
+     server fetches one from opencode's site). The npm install of its own plugin library at every start has no
+     switch: behind the fence the proxy refuses it and records the refusal.
+  4. **Its own server: a port of the agent's own, fenced by the receiving socket, and a password.** Where opencode
+     is the engine each person's agent gets a port (7810 and up, by the agents' names), given to opencode as
+     `--port <it> --hostname 127.0.0.1`. The fence (table `inet torq_agents`) lets that agent's account send to
+     that port, and answer from it only within a connection the other side opened (`ct direction reply`), and on
+     the way in takes a new connection to the port, or anything from it, only to a socket in that agent's set
+     (`socket cgroupv2 level 3 @own_<n>`): the set holds the agent's service's control group, put there by its
+     `ExecStartPre` as root (`torq-agent-own-port`) and taken out after it stops, put back after a reload of the
+     fence (which empties the sets). So no other account reaches the server (its connection is let in, and the
+     server's answer dropped before it reaches anyone but the service), no program of the agent's reaches
+     anything else by that port (a listener of another account's there, or one of the agent's own outside its
+     service, is not in the set), and a client socket of the agent's bound to that port as its source reaches
+     nothing (only replies may leave from it). The fence check (`torq-agent-fence-check`) also holds the two
+     drops for the port. Besides, the bridge gives opencode a new 64-hex-digit password at every start, in its
+     environment only (no command line, no file). A private network namespace for opencode was the other way;
+     it would cut it off from the proxy, which names its caller by the kernel's table of this namespace's
+     connections, and from the secrets daemon, and need a forwarder: more parts than one rule set.
+  5. **The bridge drives it through ACP** (`agent/src/service/engine.rs`, another arm of `Engine`): `initialize`,
+     `session/load` with the kept conversation (else `session/new`), `session/prompt` for each question; what it
+     replays while it opens a conversation is not passed on; `agent_message_chunk` is gathered into one message at a
+     time (`Say`), `tool_call` is said by its tool's name, else its kind (`Called`), `torqos_propose_change`'s
+     completed result is the proposal (`Proposed`), the prompt's result ends the question. Its own requests are
+     always answered: a permission it asks for anyway is refused (`cancelled`), anything else a client might offer
+     is answered that there is none. A question beginning with `/` goes to it as typed, as it goes to Claude Code,
+     which runs its own commands so too (seen with 2.1.316, offline: `/cost` was answered by Claude Code itself).
+     Its conversations are `ses_` and letters and digits, checked as such; Claude Code's check is unchanged, and
+     neither engine is given the other's shape of name. Forget runs `opencode session delete <session>` as the
+     agent. The service's own part changed only in plumbing: the engine's hearing is shared by the asking thread
+     and the hearing thread, and what it gives to write back is written to the engine.
+  6. **No API key yet, said plainly.** A question opencode ends with nothing said and no word used (its model
+     refused it) is told as "opencode got no answer from its model. It has no API key yet …", and the record of the
+     proxy shows the 401.
+- **Consequences:** a second engine with the same fence, audit and proposals as the first; opencode is unusable
+  for answers until the key step (the proxy adding a key from a TorqOS secret). The no-key message is inferred,
+  not read (opencode 1.15.10 does not say why over ACP): any refusal by the model reads the same. The own-port
+  rules exist only where opencode is the engine; with Claude Code the fence is as it was.
+- **Amended, 2026-11-18 (the security reader's round, `work/harness-p4`):**
+  1. **TCP's simultaneous open is closed.** A program of another account's, bound to an agent's port while it is
+     free and connecting to an agent socket that is connecting to the port at the same moment, sent a SYN *from* the
+     port to a socket in the set and was taken; conntrack then had the connection established, and the agent's
+     later packets to the port were not new (confirmed by the reader in a namespace with these rules). Now the SYN
+     to the port that reaches a socket in the set marks the connection (conntrack's mark, its top byte, the agent's
+     index + 1, the rest of the mark kept), and every other packet to the port, and every packet from it, must
+     carry that agent's mark. The window was agent code in the service's group while opencode does not hold the
+     port (Forget's `opencode session delete`, opencode's start before it binds). The fence check requires the
+     mark's drop.
+  2. **The ports are kept** (7810–7999): binds refused by the kernel (systemd's `SocketBindDeny=`, cgroup BPF) on
+     `user.slice` (every login session and every person's user manager under it) and on `torq-agents.slice`
+     (`torq agent run`); each agent's service may bind its own port alone (`SocketBindAllow=`). Before, any account
+     could take a person's port and their opencode would never start (a development web server on 7810 does it by
+     accident). System services an administrator installs are not under those slices: one that binds such a port
+     is not stopped (KNOWN-GAPS 6zzy). The bridge now says in words when its port is taken, before it starts
+     opencode.
+  3. **Ports move when a person is added** (they are given in the order of the agents' names). That changes the
+     moved agents' units (their environment and bind rules), so a switch restarts those that run, and the fence's
+     table is loaded anew with the new sets. Kept so: a stable assignment would need a table of its own to keep.
+  4. **The server's password is inherited by every program opencode runs** (a tool that prints its environment
+     puts it in what the model reads, and in the proxy's record). opencode gives no way to keep it from its
+     children. It is harmless where it goes: only sockets of the agent's own service reach the port, and they are
+     the agent already.
+
+## ADR-059 — A model's API key is a TorqOS secret, added by the model proxy
+- **Status:** built on `work/harness-p4b`, 2026-11-18 (the second item of phase 4 of `docs/HARNESS-AS-A-SYSTEM.md`,
+  which says what was run). Not merged, no full check. Adds an operation to ADR-052's closed list (its decision 3,
+  amended to point here).
+- **Context:** opencode (ADR-058) asks Anthropic's models with an API key; TorqOS gave it a placeholder that is
+  plainly not one, so Anthropic refused it. A key in the agent's account (a file, its environment, its settings)
+  is a key the model reads and can send anywhere it can reach. The secrets daemon's HTTPS operation (ADR-052 3) does
+  not fit: it reads a whole request and a whole answer (curl, buffered, the answer scrubbed), and a model's answer is
+  a stream that must come back piece by piece. The model proxy (ADR-057) already carries every request an agent
+  makes of its model, to one fixed host, by its own TLS, the caller named by the kernel.
+- **Decision:**
+  1. **A new use of a secret, `model`.** A token whose rule says it is the key of one provider's models:
+     `{"kind": "token", "model": {"provider": "anthropic"}, "actors": [...]}`. Anthropic is the one provider now
+     (`torq_wire::secrets::Provider`: its host, `api.anthropic.com`, and its header, `x-api-key`, are fixed there,
+     never a rule's or a caller's to say). Such a secret has no other use (no `https`, no `ssh`), no word of when a
+     person is asked, and one file names one key per provider. It may be a person's own (`users/<person>/secrets.json`,
+     for their own agent, `torq-agent`) or the machine's (`secrets/system.json`, for each agent account it names).
+     The person's own key, with a value, wins over the machine's. Typed: `request system secret set <name> [user
+     <you>]` (or the Secrets page), then `request system secret allow <name> model anthropic [user <you>]` (a person's
+     own names their own agent in the same change; a system one names each agent with `allow <name> agent <person>`).
+     The rules stay off every agent's proposals (ADR-052 2: the files are on the deny list; a test with a model rule
+     in each confirms it).
+  2. **How it is bound.** The value goes to one account only: the model proxy's (`torq-model-proxy`, locked,
+     alone in its group: ADR-057 1, asserted). It goes only into requests the proxy relays to its one upstream, the
+     provider's fixed host (`MODEL` is `Provider::Anthropic.host()`), over the proxy's TLS checked against the
+     machine's authorities; only in the `x-api-key` header; only for `POST /v1/messages` and
+     `POST /v1/messages/count_tokens` (not batches, files, or the organisation's admin API); and only for the
+     requests of the agent the secret's rule lets, named by the kernel (ADR-057's `who`), never by the request.
+  3. **Only on TorqOS's placeholder.** The proxy adds the key only where the request carries exactly one `x-api-key`
+     and it is the placeholder (`MODEL_KEY_PLACEHOLDER`, one file, `wire/model-key-placeholder`, which torq-wire
+     includes and `modules/agent.nix` reads into opencode's settings: no second copy). A Claude Code signed in with
+     a subscription (its own `Authorization`), or any engine with a key of its own, is passed as it came.
+  4. **How the proxy gets the value: from the broker, asked directly.** The proxy connects to the broker's socket
+     (`/run/torq/broker.sock`, the request framing torqcli and the secrets daemon use) and asks `secret-model-key
+     --agent-account <account> --provider anthropic`. The broker's gate answers that command to the caller whose
+     kernel-read uid (`SO_PEERCRED`) is the `torq-model-proxy` account, a system account and not a person's, and to
+     no one else: not the secrets daemon, not a person or an administrator, not an agent, not root's other services;
+     and the proxy's account may ask nothing else. The broker checks that the account named is a known agent of a
+     person, judges by the rules at HEAD and the store, decrypts, and answers the value and which secret it is, or
+     none and why. The broker takes the agent's account from the proxy, which had it from the kernel (ADR-057's
+     `who`): that adds no trust, since the proxy necessarily receives every key it adds. (Built first with the
+     secrets daemon between them, on a socket of its own; taken out, 2026-11-18, the controller's decision: one
+     party fewer that could name any agent, and 190 lines and a socket folder less.)
+  5. **How long it is held.** The proxy keeps a key it was handed for `MODEL_KEY_SECONDS` (30) per agent, in
+     memory, then asks again: a key deleted, replaced, or no longer allowed stops being added within 30 seconds
+     (tested: deletion). A "none" is kept 5 seconds (amended 2026-11-18, 2), so a key set is used within that. Neither the broker nor the proxy
+     writes the value to disk, an argument, the environment, a log, the journal or the record; the proxy overwrites
+     what it held when it lets it go, as far as safe code reaches (copies made by serde, hyper's header and the
+     socket's buffers are not reached), and its unit writes no core.
+  6. **No key: the proxy's own answer.** A request with the placeholder whose agent has no key is not passed on:
+     the proxy answers 401 as Anthropic's own error (`{"type":"error","error":{"type":"authentication_error",…}}`),
+     its message saying what to type and where (`torq_wire::secrets::no_model_key`), and records it (`outcome:
+     no-key`, the words in `error`). opencode does not show it (ADR-058 6); the bridge's words point at the same.
+  7. **The record, and the log.** Each request's line names the secret whose key was added (`key`:
+     `user/<person>/<name>` or `system/<name>`), never the value. The proxy's record is the per-request log, and the
+     ledger has the first hand-out of each value of each secret for each agent (`secret_model_key`, "asked by the
+     model proxy"): the broker remembers which it has ledgered by the secret, the agent and the value's file (its inode
+     and when it was written; each value is written to a file of its own), never by the value or anything made from
+     it, so a key replaced is ledgered again at its first hand-out. Nothing else logs a hand-out: the two stand in
+     for a log of its own.
+  8. **Not asked.** No person is asked before a key is added: the value never reaches the agent, each request it
+     goes in is on the person's record, and asking at each of a conversation's many requests would make the engine
+     unusable. What the agent can do with it is ask the model, on the person's account, as much as it likes: the
+     spend is the person's to watch (their provider's limits; the record's tokens).
+- **Consequences:** opencode answers with the person's own key, never seeing it. The key is only as narrow as the
+  provider makes it: anything a request to `/v1/messages` can do on that account, the agent can. A key held is
+  used for up to 30 seconds after it is deleted. The broker trusts the model proxy's word for which agent a model key
+  is for (decision 4), where for an HTTPS use it reads the kernel itself; the proxy is the one party that holds the
+  key either way.
+- **Amended, 2026-11-18 (the security reader's round, `work/harness-p4b`):**
+  1. **The model's service is no way round the fence.** Anthropic's service runs tools of its own (web search,
+     fetching a page, running code, …) and connects to the MCP servers a request names (`mcp_servers`, with an
+     `anthropic-beta: mcp-client-…` header): with the placeholder public (it is in the Nix store), any program in an
+     agent's account could have the service reach any host for it on the person's key, and the record did not show
+     it. Now, while the agents' web is closed (`torq agent network web` off), the proxy reads the body of every
+     `POST /v1/messages…` it passes (`proxy/src/outside.rs`), and refuses (403 in the service's own shape of error,
+     `permission_error`; recorded as `outcome: refused`) one that names an MCP server, carries an `anthropic-beta`
+     value beginning `mcp-client`, or has a tool whose `type` is not a client tool's. A client tool's type is none,
+     `custom`, or one of Anthropic's typed client tools, which the engine runs and for which the service reaches
+     nothing: a type beginning `bash_`, `text_editor_`, `computer_` or `memory_` (with a version after it). Every other
+     type is refused, one unknown here among them: no list of server tools is matched, so one added later is refused
+     too. A batch is read as each of its requests. A body that names a key twice where it is read (the request's own
+     keys, its tools and MCP servers at any depth, a batch's requests and their params) is refused unread: the proxy
+     and the service could each take another of the two (a parser differential); a body of another odd shape (a batch
+     that is not a list) that holds tools is refused as one that asks. This holds for requests that get the key and
+     for those with their own credential (a Claude Code signed in): Claude Code's own web search and fetching, server
+     tools, are refused while the web is closed. The agent is answered that TorqOS refused a request that asks the
+     model's service to reach the network for it, and what it asked, never how to open the web (ADR-057); the
+     person's words, in the record (and so `show system agent activity` and the Activity page), also say how: an
+     administrator sets `torq agent network web`. A request that would get the key and
+     whose body cannot be read (compressed, longer than 16 MiB, or the record's budget spent) is refused; one with its
+     own credential is passed as before (KNOWN-GAPS 6zzx). With the web open, the fence lets an agent reach any site
+     anyway: such requests pass, and their server tools and MCP servers' addresses (without the query, never a token)
+     are recorded (`server_tools`, `mcp_servers`).
+  2. **One agent cannot starve the others' key lookups.** The broker's socket takes four connections at a time from
+     one account, all the proxy's. Now a "none" (no key, or the broker not reached) is kept for 5 seconds
+     (`key::NONE_SECONDS`); one ask of the broker is under way for each agent and provider at a time, whoever asks
+     meanwhile waiting for its answer; and asks of the broker are at most three at once (`key::ASKS_AT_ONCE`), more
+     waiting their turn rather than failing. Keys are kept by agent and provider.
+  3. **A key replaced is ledgered again** (decision 7, as it now says).
+  4. **The organisation the key is of is not passed back**: on the answers to requests that got the key, the proxy
+     drops `anthropic-organization-id`. The rate-limit headers still pass (the engine paces itself by them).
+## ADR-060 — What an agent keeps, bounded: its conversations by age, its home by a btrfs quota
+- **Status:** built on `work/harness-p4h`, 2026-11-18; amended 2026-11-22 (the security reader's round, below). Not
+  merged, no full check (what was run: below, and
+  `docs/HARNESS-AS-A-SYSTEM.md`). ADR-059 is another branch's.
+- **Context:** the owner asked how the agent's history does not grow without end. Each person's agent is the
+  account `torq-agent-<person>`, its home `/var/lib/torq-agent-<person>`, where its engine keeps everything: Claude
+  Code its transcripts (`~/.claude/projects/…/*.jsonl`, `file-history`, `session-env`, …), opencode its database
+  (`~/.local/share/opencode/opencode.db`, `storage/`, `log/`). The model proxy's record was already bounded
+  (`wire/src/activity.rs`, 256 MiB a person); the home was not, and nothing kept an agent (or a runaway tool) from
+  filling the disk the person's own files are on.
+  What the engines do by themselves, read from their code: Claude Code 2.1.316 has `cleanupPeriodDays` (default
+  30, at least 1): a background sweep, about 5 s after a process starts and at most once a day (`~/.claude/
+  .last-cleanup`), deletes transcripts older than that (tried by hand on the check host, 2026-11-18, outside any
+  unit and offline: a 40-day-old transcript deleted and a 10-day-old one kept at 30; the 10-day one deleted at 5;
+  a run that ends within a second never sweeps, the bridge's long-lived process does). Set only in the account's
+  own settings, it skips the sweep where its organisation's settings could not be read; set in the managed
+  settings (`policySettings`) it never skips for that. opencode 1.15.10 has no retention setting at all: it keeps
+  its last ten log files, deletes its tools' long outputs after seven days and `git gc`s its snapshots after
+  seven, and keeps every conversation forever (`compaction.prune` is about what it sends its model, not what it
+  keeps). Its database is SQLite with no `VACUUM`: what is deleted is reused, the file does not shrink.
+- **Decision:**
+  1. **`torq agent history days`** (1 to 365, 30 by default; `torq.agent.history.days`, `modules/agent-home.nix`).
+     Claude Code is given it as `cleanupPeriodDays` in the agents' managed settings
+     (`/etc/torq/claude-code/managed-settings.json`, shown as `/etc/claude-code` only inside an agent's sandbox:
+     never in a person's own `~/.claude`, never to a person's own Claude Code). For opencode the agent's service,
+     at its start and beside the first question, lists the conversations with opencode's own `opencode session list
+     --format json` and deletes each untouched for that long with `opencode session delete` (as Forget does), never
+     the one it is in, at most 100 a start; never by reading or writing opencode's database. The number is in
+     `/etc/torq/agent-tools.json` (`historyDays`) for the service and the person's programs.
+  2. **`torq agent home limit`** (`10G` by default; a number and M, G or T, at least 100M; `torq.agent.home.limit`):
+     a hard limit, btrfs's own. `torq-agent-homes.service` (root, a oneshot, before `systemd-user-sessions.service`,
+     and run again at each switch that changes it) turns on the disk's quota groups in their **simple mode**
+     (`btrfs quota enable --simple`, Linux 6.7 and later; a mode already on is kept), makes each agent's home a
+     **subvolume of its own** and sets the **limit on its quota group** (`btrfs qgroup limit`). A home that is a
+     **subvolume of its own** and sets the **limit on its quota group** (`btrfs qgroup limit`). (How a home that
+     was a folder is converted, and what a conversion cut short leaves, as first built here was wrong in two ways
+     the security reader found: the old tree was copied where the agent could still reach it, and a start cut
+     after the exchange left the old tree beside the home as a file of `.new`. Both are replaced by the amendment
+     below.) Writes past the limit fail (`EDQUOT`); deleting works when full (both seen in a VM, Linux 6.18).
+  3. **What it made of each home is said**, in `/run/torq-agent-home/<person>.json`, everyone's to read
+     (`wire/src/home.rs`): limited (and where the kernel counts the home's use: `/sys/fs/btrfs/<disk>/qgroups/0_<id>`,
+     world-readable), blocked (since the amendment below: the limit set and not in place), or no limit and why (another file system: the dev VM and the
+     VM tests are ext4). The person sees it where they look: `show system agent` (new: their agent, what answers,
+     its home with what it holds of its limit, how long it keeps a conversation) and the Agent page ("What it
+     keeps"). Nothing is faked where there is no limit: it says "No limit: the disk it is on is ext2/ext3, …".
+  4. **The bridge says when the home is full.** Before it hands the engine a question, and when an answer fails
+     or ends early, it writes 64 KiB into a file of no name in the home (`O_TMPFILE`, gone when closed): `EDQUOT`
+     is "Your agent's home is full: it holds all its limit allows, 10 GB (`torq agent home limit`), so Claude Code
+     cannot write down what it does, and nothing was asked", with what to do (Forget; the history setting; an
+     administrator's higher limit; what fills it); `ENOSPC` is the machine's disk full.
+  5. **The agent cannot change its limit.** Both settings are `torq.*`, never an agent's to propose (ADR-041; the
+     broker refuses them even where listed). The quota is root's (`btrfs qgroup limit`, `quota disable`: EPERM as the
+     agent, seen). And no program run as an agent may make a btrfs subvolume or snapshot (the agents' seccomp filter,
+     `modules/agent-socket-families.c`, refuses `BTRFS_IOC_SUBVOL_CREATE`, `_V2`, `SNAP_CREATE`, `_V2` with EPERM, in
+     the service and under `torq agent run`): Linux lets any account make one where it may write, and a subvolume
+     inside the home would have a quota group of its own, with no limit.
+- **Why these:** simple quotas count each subvolume's writes as they happen, cheaply, with no rescan and none of
+  full quotas' cost on snapshots (the broker snapshots `/home` and `/var/lib` before each change, ADR-038); only
+  the agents' homes get a limit, so nothing of a person's can be refused by it. A subvolume per home is what a
+  quota group limits. A loop-mounted image per agent was the other way that works on any file system; it needs a
+  mount of its own, a size chosen up front, a resize to change the limit and discard to give space back. 10G: an
+  engine's own transcripts are megabytes a day, and 30 days of them far less than that; the rest is room for what
+  an agent downloads or builds in its own home, while a runaway one cannot take more than a small part of a
+  laptop's disk. 30 days: Claude Code's own default.
+- **Consequences:** an agent's home is no longer in the broker's snapshots of `/var/lib` (a nested subvolume is an
+  empty folder in a snapshot of its parent). Turning on simple quotas sets a btrfs feature that kernels before 6.7
+  cannot mount (a generation booted with an older kernel could not mount the disk; every TorqOS release is on
+  nixos-unstable, whose kernel is 6.18.67 (the 6.18 LTS line), not checked bump by bump; whether `btrfs quota disable`
+  clears the feature again was not tried). `df` inside the
+  sandbox still shows the whole disk. What stays open is KNOWN-GAPS 6zzza.
+- **Amended, 2026-11-22 (an independent security reader's round, `work/harness-p4h`):**
+  1. **On by default: the owner's choice** (2026-11-22). `torq agent home limit` stays `10G` by default. `off` is the
+     way to have none: then no quota is ever turned on and nothing is made a subvolume (the places are plain
+     folders, as before), and the person reads "No limit: the limit is off".
+  2. **No block of another file is shared into the home** (the reader's M1). Simple quotas charge a block to the
+     subvolume that first wrote it, so a file cloned into the home from anywhere else on the disk (`/var/tmp`, the
+     service's own folder) cost the home nothing. The agents' seccomp filter (the service's and `torq agent run`'s,
+     `modules/agent-socket-families.c`) now refuses `FICLONE`, `FICLONERANGE` and `FIDEDUPERANGE` (btrfs's own
+     `CLONE`, `CLONE_RANGE` and `FILE_EXTENT_SAME` are the same numbers) with `EOPNOTSUPP`, and `copy_file_range`
+     with `EXDEV`, so a program copies by reading and writing, which is counted (`cp --reflink=auto` does: seen).
+     A rename or a hard link from another subvolume is refused by btrfs itself (`EXDEV`).
+  3. **No other place on that disk to write.** The service's `/tmp` and `/var/tmp` are its own tmpfs (1G each,
+     `TemporaryFileSystem=`), not systemd's `PrivateTmp` on the disk; under `torq agent run` `/var/tmp` and
+     `/dev/shm` are tmpfs too (as `/tmp` was). What the service keeps (`/var/lib/torq-agent-memory/<person>`) is
+     written by the engine as well (the same account; no way to keep it from the engine without a second account),
+     so it is made a subvolume with a limit of its own, 256 MiB (it holds a conversation's name and count).
+  4. **New places are made subvolumes, never converted.** The agent's account no longer has NixOS make its home
+     (`createHome = false`): `torq-agent-homes.service` makes each missing place, a subvolume from the start where
+     the limit is on and the disk is btrfs, a folder elsewhere, 0700 and the agent's.
+  5. **A folder is converted out of the agent's reach** (M2, M3, L5), only during the machine's start
+     (`systemctl is-system-running`: starting) and with nothing running as that agent: (1) moved, in one rename on
+     the same disk, into `/var/lib/.torq-agent-homes/` (root's, 0700); (2) if the disk has not room for a second
+     copy (`du --apparent-size`, plus a tenth and 256 MiB, against what `df` says is free), moved back; (3) copied
+     into a new subvolume there (`cp -a --reflink=never`), `sync -f`, and a mark that the copy is whole written and
+     synced; (4) the subvolume renamed into place, `sync -f`; (5) the old tree deleted, each subvolume inside it
+     first, deepest first (a folder at inode 256), then the rest. **Every run** (not only a conversion) first
+     finishes or undoes one cut short, from the staging folder: with the mark the copy is whole (put in place if it
+     is not, the old tree deleted); without it the old tree is put back and the part-made copy deleted. An empty
+     folder found in the place meanwhile (the service's StateDirectory makes one) is removed first; anything else
+     there with a staged tree beside it is left as it is, and the agent does not run.
+  6. **Fail closed** (M4). Where the limit is set, the disk is btrfs and the limit is not in place (the folder not
+     yet converted, the conversion failed, no room, the quota not set), the state is `blocked`, with why and what an
+     administrator can do (make room, move what cannot be copied, restart the machine, or `set torq agent home limit
+     off`). Then the agent's service starts no engine and answers each question with those words, and `torq agent
+     run` runs nothing and says them; nothing said yet (no file) is the same. `torq agent run` also refuses while
+     `torq-agent-homes` is not active. On another file system, or with `off`, the plain "No limit" state stays.
+  7. **People do not wait for it.** The unit is ordered before `multi-user.target` only (not before
+     `systemd-user-sessions.service`), with `TimeoutStartSec=1h`; what waits is what runs as an agent, above. A
+     conversion cut off by the timeout is undone at the next run.
+  8. **opencode's listing** is read from the last line that begins with `[`, and one that is not empty and not such
+     a list is said in the service's journal, not taken for no conversations (L6).
+  9. **The VM test's `/var/lib`** is the subvolume `@var-lib`, as an install's (`hosts/image/disk.nix`), so the
+     agents' places are nested in it as they are on a real disk.
+  Not changed: simple quotas set a btrfs feature that kernels before 6.7 cannot mount, and nothing TorqOS does
+  turns it off again (`off` stops TorqOS turning quotas on; it does not turn off what is on). KNOWN-GAPS 6zzza.
+
+## ADR-061 — A local model for the agents: TorqOS's own unit with no network, asked through the model proxy
+- **Status:** built on `work/harness-p4c`, 2026-11-24 (the third item of phase 4 of `docs/HARNESS-AS-A-SYSTEM.md`,
+  which says what was run). Not merged, no full check. (ADR-060 is another branch's.)
+- **Context:** opencode (ADR-058) can ask any OpenAI-shaped service, and llama.cpp's server is one. A model on the
+  machine needs no account and no key, and what the agent asks need not leave the machine; but its server has many
+  routes besides a chat (raw completions, its slots and their files, its settings, an Anthropic-shaped API, tools of
+  its own that run commands and fetch pages, a fetcher of other sites), it downloads models by several flags and by
+  environment variables, and nixpkgs' module for it runs it with a dynamic account and the whole network. The research
+  brief of 2026-11-22 (the check host, llama.cpp b9190, opencode 1.15.10) has the facts this rests on.
+- **Decision:**
+  1. **`torq agent local model <name>`, a closed set** (`local-model/catalogue.nix`): each name a file at a commit of
+     its repository on Hugging Face, its SHA-256, its size, its licence, the context it is run with, the most opencode
+     asks for in one answer, the unit's memory limit, and a chat template where the file has none. Two now:
+     `qwen3-4b-instruct-2507-q4km` (Apache-2.0, 2.5 GB; non-thinking, trained for tool use; a tool call measured with
+     it, by the brief) and `qwen2.5-coder-1.5b-instruct-q4km` (Apache-2.0, 1.1 GB; its hash fetched with
+     `nix-prefetch-url` on 2026-11-23, matching Hugging Face's). The option's type is the catalogue's names, so the
+     module and torqcli's schema (`/etc/torq/nixos-schema.json`, from the option's type) take nothing else. The file
+     is fetched by Nix (`fetchurl`, a fixed-output derivation) when the system is built: what arrives is checked, and
+     nothing is fetched at run time. Not set, the default: no account, no unit, no file. With it: `threads`, `context`
+     and `memory` under the same `torq agent local`, each with the catalogue's default. Nothing of it is an agent's to
+     propose (`torq.*`, the broker's rule; its test names these settings), and the catalogue and the package are
+     `torq.localModel.*`, which the configuration tree cannot set (`modules/settings-fence.nix`).
+  2. **TorqOS's own unit, `torq-llm.service`, not nixpkgs' `services.llama-cpp`** (`modules/local-model.nix`): a fixed
+     system account `torq-llm`, alone in its group, with no password, shell, home or SSH key (asserted, as the proxy's
+     is). No network at all: `PrivateNetwork` (a namespace of its own with only its loopback), `RestrictAddressFamilies
+     = AF_UNIX`, `IPAddressDeny = any` (asserted, with its account and `ProtectSystem`). `ProtectSystem=strict`,
+     `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `PrivateUsers`, `PrivateIPC`, no capability, `NoNewPrivileges`,
+     `MemoryDenyWriteExecute` (llama.cpp runs with it: its CPU code is loaded from files), the system-service call
+     filter without the privileged calls, no core, `MemoryMax` from the setting. Its environment is emptied (`env -i`):
+     llama.cpp takes any of its flags from `LLAMA_ARG_*` (a download, its tools), and `HF_TOKEN`, `LLAMA_CACHE` and
+     `GGML_BACKEND_PATH` (a library to load) besides, and none of what the service manager gives every unit is read.
+     Its working directory is `/var/empty` (ggml also looks for its CPU libraries there). Its flags: `-m <store path>
+     --host /run/torq-llm/llm.sock --offline --no-ui --no-slots -np 1 -c <context> --cache-ram 1024 --jinja -a
+     <name>`, `-t` where set, a template where the catalogue names one; never a flag that downloads, its tools, its
+     fetcher, its settings' or slots' writing, metrics. One question at a time; a conversation and its title are asked
+     in turn, so up to 1 GiB of earlier prompts is kept in memory, within the limit.
+  3. **A unix socket in a directory the proxy's group enters**: `/run/torq-llm`, `2750 torq-llm:torq-model-proxy`
+     (the set-group-id makes the socket the proxy's group's; the unit's `UMask=0007` makes it `0770`). So only the
+     model's account, the proxy's and root reach it. Not TCP: any account could reach a port on 127.0.0.1, and take
+     it while the server is down (ADR-057 1's problem). The directory is made by tmpfiles at boot and kept, **not a
+     `RuntimeDirectory`**: systemd removes one at every stop and restart, and a directory removed takes away the mounts
+     that hide it inside the agents' sandboxes already running (Linux detaches the mounts on a removed directory), and
+     the new one would be seen there. As root before each start the unit makes it again if it is gone, sets its owner
+     and mode, and removes a socket a start before left (llama.cpp does not, and then cannot listen). And it is hidden
+     wherever an agent runs: `InaccessiblePaths` in the agent's service, a tmpfs over it under `torq agent run`.
+  4. **The proxy's one route to it**: `POST /local/v1/chat/completions` on 127.0.0.1:7801 (`proxy/src/local.rs`),
+     passed to the socket as `POST /v1/chat/completions`, with `content-type`, `content-length` and `accept` and
+     nothing else (no credential, no cookie, nothing the engine says of itself; the query left out). Every other path
+     under `/local`, and every other method, is answered 404 in words and recorded (`refused`), and nothing reaches the
+     socket; so is `/local` on a machine with none. Not `/v1/messages`: that is Anthropic's path, and llama.cpp answers
+     it too. The proxy's bounds hold as for Anthropic's requests (only agent accounts, by the kernel's word; 64 under
+     way for each; the record's budget; the bounds of what is read). Whether a local model answers is one word in the
+     proxy's settings (`local`), the socket the proxy's own constant.
+  5. **Recorded as Anthropic's requests are**, in the same line (`torq_wire::activity`), with `local: true`
+     (`proxy/src/read.rs`, the OpenAI shape): the model named, the `system` and `developer` messages as the engine's
+     instructions (their fingerprint and, where new, their words), what is new after the model's last message (the
+     person's words; each `tool` message with the tool's name, from the call it answers), a past rewritten marked;
+     from the answer, streamed or whole, its words (`delta.content`), each tool it calls with its arguments
+     (`tool_calls`, by index), its reasoning by its kind only, the tokens (`usage`, the cached part as read from the
+     cache), why it stopped, an error in its words. opencode's own name for its conversation (`x-session-affinity`) is
+     taken as the conversation where Claude Code's header is not given, for Anthropic's requests too.
+     `show system agent activity` and the Activity page say "the local model, on this machine".
+  6. **No key, and nothing like ADR-059's server tools.** llama.cpp's server runs tools of its own only with
+     `--tools` and fetches other sites only with `--ui-mcp-proxy`, or for an image given to a model with a vision
+     projector; TorqOS gives it none of those, and it has no network either way. So the proxy does not read the
+     request's tools for the local model: a tool there is the engine's to run.
+  7. **opencode**: where a local model is set, its settings (`OPENCODE_CONFIG_CONTENT`, modules/agent.nix) gain a
+     provider `local` (`@ai-sdk/openai-compatible`, opencode's own copy, no download), `baseURL
+     http://127.0.0.1:7801/local/v1`, `timeout: false` (a first question on a slow processor takes minutes), the model
+     with `limit.context` the server's `-c` and `limit.output` the catalogue's (at most a quarter of the context), and
+     `enabled_providers` gains `local`. **`torq agent opencodeModel local|anthropic`** says which it starts with; not
+     set, the local one where one is set, else Anthropic's (as before). One word beside `torq agent engine`, not a
+     container `torq agent opencode …`: `torq.agent.opencode` is the package already (internal), and the choice is one
+     value. With `local`, opencode's `model` and `small_model` (its titles) are the local one, so nothing goes to
+     Anthropic unasked; with `anthropic`, they are left to opencode as before. The bridge's words when opencode gets
+     no answer say the local model's case too.
+  8. **llama.cpp's build is nixpkgs', with every x86 CPU variant** (`local-model/package.nix`: `GGML_BACKEND_DL`,
+     `GGML_CPU_ALL_VARIANTS`, `GGML_BACKEND_DIR` its own `lib/`): nixpkgs' is for the plainest x86_64 (no AVX), which
+     runs everywhere and leaves an AVX2 or AVX-512 processor at a fraction of its speed. Fourteen variants, the plainest
+     among them, the best chosen at its start. Measured on the check host (2026-11-24): the build took 8 min 45 s with 8
+     cores, while another builder ran VM tests; it chose its AVX variant there (`sandybridge`, the host has AVX and no
+     AVX2) and ran the 4B model at 13.0 tokens a second reading and 6.5 writing with 4 threads, as the brief's AVX-only
+     build did (14.1 and 6.5), where nixpkgs' plain build does 7.7 and 2.0. A machine with AVX2 has not run it.
+- **Considered and not chosen:** *nixpkgs' `services.llama-cpp` with overrides* (a dynamic account, which the socket's
+  group cannot name; the network on; a cache directory; a model preset that downloads: each to be forced off, and kept
+  off as nixpkgs changes); *TCP on 127.0.0.1* (3, above); *Ollama* (a daemon that pulls models by name from its
+  registry at run time, the opposite of 1); *`--api-key`* (behind a directory only the proxy enters it adds nothing, and
+  its health and model list are public anyway); *a catalogue entry for tests in the catalogue itself* (a tiny story
+  model would be a choice on every machine: the VM test adds it to `torq.localModel.catalogue`, which no machine's tree
+  can set); *opencode's `small_model` left to opencode with the local model chosen* (it would ask Anthropic's for a
+  title, with no key, or with the person's).
+- **Consequences:** a person can have an agent with no account anywhere and nothing sent off the machine, at the cost
+  of the model's quality and speed on a processor. Every person's agent shares one model, one question at a time. The
+  file is part of the system's closure (2.5 GB for the 4B model), downloaded from Hugging Face by each machine that sets
+  it (no cache of our own, ADR-038/039). llama.cpp is C++ reading what the agents send; what limits it is its unit.
+
+## ADR-062 — Projects: explicit opt-in micro-VMs for isolated AI and application development
+- **Status:** proposed 2026-11-30; **accepted (MVP-first, amended 2026-12-10)**. The MVP is built on
+  `work/agent-projects-mvp` (ported onto post-ADR-064 `main` 2026-12-11): a project's folders in the configuration
+  (steps 1, user tier), its micro-VM (microvm.nix + cloud-hypervisor + KVM, steps 2a/2b), its one recorded way out
+  through the model proxy (step 3), sessions into the VM (`torq ai <harness> [project]`, harnesses enabled per machine
+  under `torq.agent.projects.harness`, steps 4a/4b/5), and the fenced way back (step 3 of the old list: what host
+  programs execute from the folder is read-only to the VM). Nothing of a coding tool is on anyone's PATH (ADR-063
+  dropped); the internal agent is TorqOS's own since ADR-064, and the harnesses here run in the projects' VMs alone.
+- **Context:** Running coding harnesses (Claude Code, opencode, custom tools) or building applications needs a real
+  workspace with the web, package tooling and project dependencies, while still isolating untrusted repos and agent runs
+  from the rest of the machine. Earlier drafts also hijacked plain `claude` and `opencode` on every user's `PATH` and
+  paired this with blocking AI services on people's own accounts (ADR-063). On 2026-12-10 the owner reversed that:
+  system and user configuration stay NixOS style, and people stay free in their own account (so `claude`, `opencode`,
+  Paseo and other user tools run normally outside TorqOS). Projects are the **explicit, opt-in** isolated development
+  environment that TorqOS recommends for AI harnesses and application work.
+- **Decision (MVP first, then bridges after UX & Desktop):**
+  1. **A project is an isolated micro-VM configured in `torqcli`**: `set users <you> agent project <name> folder <path>`
+     (user tier, theirs alone, ledgered in `users/<you>/projects.json`). Not the home directory itself, not a hidden
+     folder of it, and not nested inside another project.
+  2. **Micro-VM isolation** (microvm.nix, cloud-hypervisor, KVM): the project folder shared via virtiofs at its host
+     path; host `/nix/store` read-only under a writable overlay; its own writable disk counted in the agent's home limit
+     (ADR-060; no longer, since the amendment of 2026-12-18 below); root inside the VM so project tooling and dev
+     shells build inside the VM rather than on the host's Nix daemon.
+  3. **The way back is fenced:** files that host programs execute from the folder (`.git/config`, `.git/hooks`,
+     `.envrc`, `.vscode`, `.idea`, `.claude/settings*.json`) are read-only to the VM.
+  4. **Recorded network through the proxy:** each VM's one way out is its project socket on `torq-model-proxy`
+     (web allowed by default, every site recorded under the project's name; `torq agent projects web false` narrows it).
+  5. **Explicit entry, no `PATH` hijacking:** sessions start explicitly via `torq ai <harness> [project]` (or
+     `torq project …`). TorqOS does **not** install `claude` or `opencode` wrappers on people's `PATH`; users running
+     harnesses outside a project see a plain recommendation in docs / `show system agent` that a Project micro-VM is the
+     safer way.
+  6. **Deferred until after Desktop & UX (Phase 5):** git push gateway, desktop bridges (localhost dev-server ports,
+     link notifications, clipboard paste, host-to-guest file watcher), automatic virtio-mem memory management, and
+     custom harness guest modules.
+- **Consequences:** users get a clean, isolated `"develop in here"` micro-VM when they ask for one, without fighting
+  their normal NixOS tools (`claude`, `opencode`, Paseo, IDE extensions) outside projects.
+- **Amended 2026-12-18 (the audit's M1, `docs/AUDIT-2026-12-18.md`; `work/project-account`): a person's projects' VMs
+  run as an account of their own, `torq-project-<person>`, never as the person's agent.**
+  1. **Why.** As built, `torq-project-<person>@<project>` ran as `torq-agent-<person>`, the account the person's
+     internal agent (ADR-064) and `torq agent run` run as, and kept its disks and sockets in that account's home. The
+     internal agent answers to whatever its model was last told, and it could read a VM's disks (a coding tool's
+     sign-in), take each start's key and be root in the VM: the project's folder without its person's yes, and the web,
+     which projects have and the agent must not. Nothing separated the two but intent.
+  2. **The account.** `torq-project-<person>` for each person in `torq.agent.people`, where a harness is enabled
+     (`modules/agent-guest.nix`): a system account with no password, no shell, no home, no user manager, in no group
+     but its own (asserted, as the checker's and the proxy's are; its unit is given `kvm` for the hypervisor's one
+     device). Its name fits NixOS's 31 characters only for a person's name of at most 18: where a harness is enabled, a
+     longer name in `torq.agent.people` is refused, in words; so is a name beginning `prepare-`, whose VMs' unit
+     would take the name of the unit that prepares another person's. One account for all of a person's projects, as before:
+     what keeps one project's VM from another's folder is unchanged (each folder bound in a place of root's, each
+     virtiofsd in its own sandbox).
+  3. **What it owns.** What the VMs keep (`/var/lib/torq-project-<person>/<project>`: the disks, the hypervisor's API
+     and vsock sockets, the shares' sockets), 0700, outside the agent's home; the session folder
+     (`/run/torq-session/<person>/<project>`, 0700, the person let in to read by an ACL); and the ACL on the project's
+     folder that `torq ai` sets as the person. The agent's account is named in none of them.
+  4. **At the model proxy** a caller on the socket for projects is a project's VM only if its uid is that account's
+     and its process is in a unit of one of that person's projects; the person's agent's uid is turned away there
+     whatever unit its process is in. The record is as it was: the person, their agent's name, the project. The
+     person's key is asked for as before, under their agent's name: a project's requests carry the same key the
+     agent's do.
+  5. **Everywhere else it is held at least as an agent is.** The broker refuses it everything, reading the ledger
+     included (an agent proposes and reads; this account has nothing to ask). The Nix daemon does not serve it
+     (`allowed-users` names root, administrators and the checker; the assertion holds it out). The agents' packet
+     filter refuses its every packet, the proxy's port included: its unit makes unix sockets only. polkit refuses it
+     every action, and the system bus refuses it name lookups, as for an agent. A folder it owns is not written from a
+     backup.
+  6. **What the agent can no longer reach,** each shown by `tests/agent-projects.nix` as the agent's account with a
+     project's VM running (its hypervisor a stand-in): the VMs' disks and their folder, the hypervisor's and the
+     shares' sockets, the session's key and bridge, the project's folder where it is and where it is bound, the VM's
+     processes (no signal, nothing of `/proc/<pid>` that needs the right to trace). That rests on the two accounts
+     being two (file modes, the kernel's rule for signals and tracing): nothing was added to the agent's unit or to
+     `torq agent run`'s sandbox for it, since a path hidden there would hide what the account cannot open anyway.
+     **One thing it still reads, where its person turned that on:** with `torq agent journal true` (off by default)
+     the agent's account is in `systemd-journal` and reads every unit's journal, the VMs' units' included, and a VM's
+     unit's journal carries the guest's serial console. It was so before this amendment and is left (KNOWN-GAPS 6zzzd).
+  7. **What it costs.** The VMs' disks no longer count against the agent's home limit (2, above; ADR-060), and
+     nothing bounds them yet but their own size (two disks of 64 GiB a project, sparse): KNOWN-GAPS 6zzzd. Nothing
+     moves what a machine already kept under `/var/lib/torq-agent-<person>/projects` (the feature is unreleased): it
+     is left there, the agent's own to read as before, until someone deletes it.
+
+## ADR-063 — AI services on people's own accounts (dropped)
+- **Status:** proposed 2026-11-30; **dropped 2026-12-10** by the owner.
+- **Decision:** TorqOS does **not** block AI API endpoints or harnesses in people's own accounts. People stay free in
+  their own NixOS user space (`docs/VISION.md`); TorqOS recommends and warns that Projects (ADR-062) are the right,
+  isolated way to run AI harnesses and applications, without attempting to police or break tools like Paseo, Claude
+  Code or opencode running in user space.
+
+## ADR-064 — TorqOS is the internal agent's harness: API-key and local-model only, with bounded shell and person-asked file access
+- **Status:** accepted, 2026-12-10 (owner decision). Amends ADR-055; supersedes ADR-058's use of opencode as an
+  internal agent engine.
+- **Context:** Driving Claude Code and opencode as subprocesses inside `torq-agent@<person>.service` (ADR-055,
+  ADR-058) blurred the line between TorqOS's internal OS assistant and the person's own coding tools, required fragile
+  CLI/ACP bridges, OAuth subscription workarounds, per-agent opencode TCP port fencing (`7810-7999`), and plain `claude`
+  PATH wrappers. Meanwhile, development work belongs in Projects (ADR-062) or normal user space — the internal TorqOS
+  agent's job is helping the person inspect, operate and configure the machine.
+- **Decision:**
+  1. **TorqOS is the harness for the internal agent.** `torq-agent-service` (`torq-agent@<person>.service`, running as
+     `torq-agent-<person>` inside the existing systemd + Landlock + seccomp + nftables sandbox) runs TorqOS's own
+     small, boring Rust API-only agent loop directly. External coding CLIs (Claude Code, opencode) are no longer run as
+     the internal agent engine, and the per-agent opencode TCP port rules (`7810-7999`, `torq-agent-own-port`) and plain
+     `claude` wrapper (`torq-agent-claude`) are removed.
+  2. **API-key and local-model only.** The internal agent talks exclusively to `torq-model-proxy` using either:
+     - **Anthropic Messages API** (`provider = "anthropic"`, key from TorqOS Secrets via `secret-model-key`),
+     - **OpenAI-compatible Chat Completions API** (`provider = "openai"`, `"openrouter"`, or an administrator-configured
+       `"custom"` HTTPS endpoint; key from TorqOS Secrets via `secret-model-key`), or
+     - **Local `torq-llm`** (`provider = "local"`, ADR-061, `/local/v1/chat/completions`, no key needed).
+     No OAuth subscription sign-in flows exist in the internal agent. Configured via `torq agent provider`,
+     `torq agent model`, and (for `custom`) `torq agent endpoint` (administrator-only, never an agent's to propose).
+  3. **Internal agent tools (closed Rust enum, bounded, auditable):**
+     - **TorqOS OS tools** (`agent/src/tools.rs`): `read_journal`, `hardware_facts`, `show_configuration`,
+       `show_ledger`, `show_alarms`, `nixos_option_docs`, and `propose_change` (checked by `torq-check`, ADR-056;
+       always waits for the person's approval). `torq-mcp` remains available as an optional standalone MCP server.
+     - **Bounded shell (`run_command`):** runs `sh -c <command>` inside the existing `torq-agent-<person>` sandbox
+       (read-only system, private `/tmp` and `/dev/shm`, btrfs-quota'd agent home, no sudo/setuid, Landlock + seccomp,
+       nftables network fence through `torq-model-proxy`, own process group with `PROGRAM_TIMEOUT` and
+       `MAX_PROGRAM_BYTES`, killed immediately on `Stop`).
+     - **File view and edit (`read_file`, `edit_file`):**
+       - Inside the agent's own home (`/var/lib/torq-agent-<person>`) or its private `/tmp`: allowed directly.
+       - For the person's files outside the agent's sandbox (`/home/<person>/…`): `torq-agent-<person>` retains
+         **zero OS access** (`ProtectHome=true`, kernel `EACCES`). Instead, the service sends a structured
+         `Event::FileRequest` over `/run/torq-agent/<person>.sock` to the person's connected client (`torq ask`,
+         `torq-agent-ui`, or the AI dock), showing the exact path, operation (`read` or `edit`), reason, and full
+         proposed diff. Only if the person explicitly approves does the person's client perform that single bounded
+         read or edit and return `Request::FileResponse` over the socket. System configuration paths (`/etc`,
+         `/var/lib/torq`, etc.) are never edited by `edit_file` (refused with a pointer to `propose_change`), and
+         sensitive credential directories (`~/.ssh`, `~/.gnupg`, `~/.config/torq`, etc.) are refused by default.
+  4. **Conversation history & retention:** stored as JSONL in the agent's own state directory
+     (`/var/lib/torq-agent-memory/<person>`), pruned by `torq agent history days` (ADR-060), erased cleanly by `Forget`.
+  5. **Proxy compression (Headroom):** considered and **deferred** on 2026-12-10; users can run Headroom inside their
+     own projects or user space if they want it.
+- **Consequences:** removes thousands of lines of brittle CLI/ACP/OAuth/port-fencing complexity and Anthropic
+  subscription-terms exposure; keeps the kernel-enforced `ProtectHome=true` fence intact while still letting the
+  internal agent run bounded shell commands and ask the person to view/edit files; gives TorqOS full ownership of
+  streaming, tool events, and future Phase 5/6 AI dock & workbench UX.
+
+## ADR-065 — The TorqOS AI dock: a rail and a drawer of its own (built as an experiment, parked)
+- **Status:** built 2026-12-12 as an experiment; **parked the same day by the owner**, **off by default**
+  (`torq.agent.dock.enable = false`). Not part of the desktop's expected experience.
+- **Context:** Phase 5 needs a place for the person's agent that is not a panel popup: the conversation,
+  what it proposes, later what it is doing. An applet's popup cannot be a container, and COSMIC's panel
+  and dock are COSMIC's.
+- **What exists:** `torq-agent-dock` (`settings/`, `modules/agent-dock.nix`), a libcosmic program whose
+  only surface is a layer-shell surface (`org.torqos.AgentDock`, no main window). A floating pill on the
+  left edge, sized to its contents and shaped/timed from COSMIC's own dock config (size, padding, margin,
+  radius, border, opacity, watched live). Auto-hide is TorqOS's own: hidden with a visible accent handle,
+  `--no-auto-hide` keeps it shown, overlay always (no reserved width). The mark opens a 420 px drawer with
+  the conversation (the window's own `agentview::State`); the mark, a `window-close-symbolic` button or
+  Escape closes it, and it holds the keyboard exclusively while open. `--open` opens a running dock by
+  single-instance activation. Settings: `torq.agent.dock.enable` (false) and `.autoHide` (true); the user
+  unit exists only with the desktop and a provider, and the binary exits 0 where the person has no agent.
+- **Not built:** `OnOverlap` (hide only when a window overlaps; plain pointer auto-hide is what exists); a
+  VM test of the surface (unit tests cover the geometry); the right edge; click-outside close (a layer
+  surface gets no outside clicks); the panel applet opening the rail.
+- **Owner's decisions:** the pill's theme background at the dock's opacity but the drawer's near-opaque; a
+  clear close button and Escape that work at once; a faint handle to find; the dock off by default, because
+  the owner does not like it.
+
+## ADR-066 — Markdown documents are first-class, and Quick Look where COSMIC allows it
+- **Status:** accepted, 2026-12-12 (the owner's request). Desktop only: the viewer is a program in the
+  desktop's package set, and the base has no graphic stack (ADR-034).
+- **Context:** The person's documents (a repository's `README.md`, a project's notes) open in COSMIC Files.
+  Its Space is a gallery, not a previewer: `bind!([], Key::Character(" ".into()), Gallery)`
+  (cosmic-files `key_bind.rs:46`), and Ctrl+Space toggles the Details pane (`Preview`, `dialog.rs:1700`).
+  Neither draws Markdown: a text/`*` file is read as raw text (first 256 KiB, `tab.rs:2137`,
+  `TEXT_PREVIEW_MAX_BYTES`) into a `text_editor`, in the Details pane (`tab.rs:2360`) and in the gallery
+  (`tab.rs:5161`). There is no previewer plugin or hook: `thumbnailer.rs` runs external programs only to
+  write an icon cache for the grid (`%i`, `%o`, `%s`), which a Space press does not use. The one thing
+  COSMIC Files runs with a *selected file* is a configured context action (`context_action.rs`;
+  its `Exec` gets `%f`, `mime_app.rs:113`), a system default of `com.system76.CosmicFiles` v1 that a
+  person's own `context_actions` replaces whole (cosmic-config's per-key fallback).
+- **What exists:** `torq-markdown` (`settings/src/markdown_viewer.rs`) on `settings/src/markdown.rs`, the
+  one Markdown parse-and-draw path the agent's answers already use (the parse cache included: one
+  document is turn 0). A window shows the file as iced draws Markdown — headings, lists, tables, inline
+  code, code blocks in monospace — in a readable 860 px column, with a **Source** toggle; a relative
+  link to another Markdown file opens in the same window (**Back** returns), `https` opens through
+  `torq::app::open_url`, and any other link is shown and not opened. An image is shown only when it is a
+  real file inside the document's folder (symlinks resolved, `..` and remote URLs refused): nothing is
+  fetched. The file is watched with inotify (a `notify` subscription, no polling) and redrawn when it
+  changes. No file: the portal's file chooser asks. Each launch is its own window: a Quick Look must open
+  beside a document already open. `--check <file>` prints the parse stats with no window and no display.
+  `--peek <file>` is Quick Look: the same document, borderless, closed by Space or Escape.
+- **Integration:** the desktop entry "TorqOS Markdown" (`MimeType=text/markdown;text/x-markdown;`,
+  `Exec=torq-markdown %F`, a Quick Look action) comes with the settings package like the other entries.
+  `torq.desktop.markdown.enable` (true) makes it the default handler through
+  `xdg.mime.defaultApplications` — `/etc/xdg/mimeapps.list`, the lowest priority, so a person's own
+  `~/.config/mimeapps.list` still wins — and installs a COSMIC Files context action **Quick Look**, which
+  is the only file-aware hook COSMIC Files has. A global COSMIC shortcut is deliberately not faked: a
+  shortcut is not file-aware, so it cannot mean "this file".
+- **What a person can do now:** double-click a `.md` (or Open With → TorqOS Markdown) to read it
+  formatted, with live reload; right-click one in COSMIC Files → **Quick Look** to see it in a compact
+  window and Space or Escape to close. Space in COSMIC Files itself still opens its gallery: it cannot be
+  rebound per file.
+- **Not built:** a previewer inside COSMIC Files (it has no hook; its gallery and Details pane are its
+  own code), Space in COSMIC Files, Ctrl+F find, remote images (never fetched by design), and selecting
+  text in the Source view.
+- **Owner's request:** "add markdown files as first class docs in TorqOS; I want Space to quick look at
+  files etc. to show the formatted markdown; might just need a simple binary for markdowns".
+
+## ADR-067 — A person's agent keeps several conversations: one file each, a cap, and a name of its own
+- **Status:** accepted, 2026-12-12 (owner decisions). Extends ADR-060 and ADR-064's one conversation.
+- **Context:** the service kept one conversation (`history.json`) and `Forget` deleted it. A person who wants to ask
+  about two things, or come back to one, lost the other; the window could show only the one. Yet what the model proxy
+  records is already grouped by a session id (`x-torq-session`), and the state folder has a small quota, so several
+  conversations cost little and can be bounded like one.
+- **Decision:**
+  1. **Storage: one file a conversation** in the agent's state folder (0700, `torq-agent-<person>`, its 256 MiB quota):
+     `sessions/<id>.json` (`{v,id,title,title_from,created_unix,updated_unix,questions,messages}`), `current` (the
+     selected id), `next` (the id counter, never reused) and `generation` (the selection's change counter, which the
+     windows reset on). Ids stay `torq-<unix>-<n>`, a valid proxy session tag, so `show system agent activity
+     conversation <id>` works unchanged. An older `history.json` is copied into `sessions/` once (fsynced) and removed;
+     an unreadable one starts a fresh conversation, as before.
+  2. **Bounds:** each file keeps ADR-060's 60 messages / 384 KiB kept / 512 KiB file; an untouched conversation past
+     `torq agent history days` is deleted at load, never the current one; past the cap the oldest `updated_unix` goes,
+     never the current one (where it is all that is left, a new one is refused). The cap is a setting,
+     `torq.agent.sessions.max` (50 by default, 1 to 1000), written as `sessionsMax` in `/etc/torq/agent-service.json`
+     as `historyDays` is. Names read from the folder are never trusted: each must be an id, its file a regular file
+     opened `O_NOFOLLOW`, and the `id` in it must be its name's; a title is cleaned on the way in and out.
+  3. **One current conversation per person**, the service's: `torq ask`, the applet and the window share it, so a
+     selection in one is what the others then show. `Forget` still means "delete the current one"; the wire adds
+     `List`, `New`, `Select`, `Rename`, `Delete` and `Event::Sessions { current, sessions, removed }`, new frames only
+     (an older service refuses `list` as "not a request"; the new client says so plainly). `New`/`Select`, and
+     deleting another conversation, are refused while a question is answered ("stop it first"); deleting the one being
+     answered stops it first, then deletes (the window asks once: "Stop the answer and delete this conversation?").
+  4. **Titles are written by the model, once.** After the first answered turn of a conversation the service makes one
+     bounded call, after `Done`, in a guarded background step so the answer is never delayed: same provider, model and
+     proxy, the *same session id* (so the record lists it in that conversation), no tools, `max_tokens = 24`, asked for
+     at most six words in the language of the question, given the question and the first 1200 characters of the answer.
+     It is cleaned to one line, ≤60 characters (`…` when cut), control characters and leading `#`/`-`/`•` removed,
+     wrapping quotes and backticks dropped, empty refused; display only, never one of TorqOS's action rows. A model
+     error, no model, or an empty result leaves the first question as the title. `title_from` is `model`, `person` or
+     `question`; a person's rename sets `person`, and the model never writes over it (rechecked under the lock).
+  5. **The person's surface:** `show system agent sessions` (each id, title, questions, when last spoken in, `*` on the
+     current one, the cap), `request system agent new|session <id>|rename <id> <title>|delete <id>`, and
+     `torq ask [--session <id> | --new]`. The window has a 240 px sidebar (New conversation; a row a conversation,
+     the current marked; the cap's drop said; Rename/Delete behind each row's …; Ctrl+N and F2), and the applet's popup
+     names the current conversation and offers the last three to switch to. The dock's drawer names it in its header.
+- **Security:** everything stays in the agent's state folder (0700, `torq-agent-<person>`, the 256 MiB quota); the
+  person reaches the conversations only through their socket, whose `SO_PEERCRED` admits only them; no home file, no
+  config, no new socket, no new privilege; title text never crosses into a root program. Deleting a conversation
+  deletes its file. Still one question at a time; a naming call is not a question and is guarded (at most one).
+- **Consequences:** `history.json` and `Conversation::fresh(generation)` are gone; `generation` is now the selection's
+  counter (bumped on New/Select/Delete-of-current/Forget), and windows learn which conversation is current from
+  `Event::Sessions` (a switch and a delete move the counter alike). One extra model request is recorded per new
+  conversation (~24 output tokens), the question it repeats included.

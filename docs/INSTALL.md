@@ -89,9 +89,10 @@ UEFI machines only, as the image does (turn off Secure Boot: ROADMAP, later).
    never the stick it started from — each with its size, how it is attached and what is on it now.
    Choose one, then type its name again (`nvme0n1`, `sda`): **everything on that disk is erased**.
    Nothing is written before the name is typed.
-4. It writes TorqOS to the disk, reads it all back to check it, and detects the machine's hardware
+4. It detects the machine's hardware
    (NixOS's own `nixos-generate-config`: the drivers, firmware and microcode this machine needs),
-   leaving that on the new disk.
+   and if that fails writes nothing. Then it writes TorqOS to the disk, reads it all back to check
+   it, and leaves the detected hardware on the new disk.
 5. Remove the stick and restart. The disk grows to its full size and first-boot setup runs, as on
    the image; change #1 records the detected hardware as the machine's `hardware-configuration.nix`.
 
@@ -120,7 +121,16 @@ can write to stays a dev-mode source). The first `request system update` moves t
 TorqOS's releases (`git+https://github.com/torqosorg/torqos-releases?ref=stable`, ADR-028); every
 update after takes the newest release on `stable`, and only one signed with the release key the
 machine was installed with (`/etc/torq/release-signers`): anything else is refused before it is
-loaded.
+loaded. A pre-release is not on `stable`: take one by its tag,
+`set system software torq source "git+https://github.com/torqosorg/torqos-releases?ref=refs/tags/v0.4.0-rc1"`,
+checked the same (an image made from a pre-release is offered `stable` by its first update, marked a
+downgrade: KNOWN-GAPS 6zzd). The releases' earlier address (`netstacks/torqos-releases`,
+`torq.releases.former`) is still the releases as git, checked the same, and an update moves a
+`git+https://` source there to the address now (`request system update`, `configure`, `show | compare`,
+`commit`); the releases as a tarball (`github:`) are refused at either address. On 0.3.2 update as
+usual; on 0.4.0-rc1 with the old address, set the new one by hand first, at the rc's tag
+(`?ref=refs/tags/v0.4.0-rc1`; `?ref=stable` only once 0.4.0 is on it) (KNOWN-GAPS 6zzg, 6zzh;
+ADR-028, amended 2026-11-12).
 
 NixOS's own software (the kernel, services, applications) comes signed from NixOS's binary cache, as
 on any NixOS machine; the machine builds TorqOS's few small pieces itself (ADR-023). Setup's switch

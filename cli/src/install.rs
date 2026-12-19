@@ -153,6 +153,9 @@ pub fn disks(sys: &Path, busy: &BTreeSet<String>) -> Result<Vec<Disk>> {
         // "ATA" is a SATA disk's vendor as Linux reads it: not the maker.
         let vendor = read("device/vendor");
         let model = [if vendor == "ATA" { String::new() } else { vendor }, read("device/model")].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+        // The disk's own words, shown on the console: without what could redraw the list or the
+        // warning there (an escape sequence in a USB disk's name for itself).
+        let model: String = model.chars().filter(|c| !crate::history::hidden(*c)).collect();
         let bus = bus(&std::fs::canonicalize(&d).unwrap_or(d.clone()));
         let (seq, dev) = (read("diskseq"), read("dev"));
         let mut parts: Vec<String> = parts.iter().filter_map(|p| p.file_name().map(|f| f.to_string_lossy().into_owned())).collect();
@@ -357,7 +360,7 @@ impl Shown {
     }
 }
 
-/// The installer's console: check its own copy of TorqOS, then choose, write, detect; again from
+/// The installer's console: check its own copy of TorqOS, then choose, detect, write; again from
 /// the start if anything fails.
 pub fn run() -> Result<()> {
     if !rustix::process::geteuid().is_root() {
@@ -444,18 +447,64 @@ fn install(image: &Path, bytes: u64, sha: &str) -> Result<String> {
         bail!("Not confirmed: nothing was written.");
     }
     others_labelled(d)?;
+    // Before the write: hardware that cannot be detected then costs the disk nothing.
+    println!("  Detecting this machine's hardware ...");
+    let hardware = tool("nixos-generate-config", &["--show-hardware-config", "--no-filesystems"])
+        .and_then(|detected| hardware_file(&detected, &found(Path::new("/sys")), &read_meta("file-systems.nix")?))
+        .with_context(|| format!("detecting this machine's hardware (nothing was written to {})", d.name))?;
+    // Likewise what the first build is carried: unreadable or missing here, it costs the disk nothing.
+    let carried = carried_for_first_build(Path::new(FIRST_BUILD), Path::new("/"))
+        .with_context(|| format!("reading what the installer carries for the first build (nothing was written to {})", d.name))?;
+    // And what the steps after the write run (their tools, a place to mount): only what needs the
+    // new disk itself is left to fail after it.
+    ready_for_after(Path::new(BIN), &d.name)?;
     write(image, bytes, sha, d)?;
-    if let Err(e) = detect(d) {
+    if let Err(e) = leave(d, &hardware, carried.as_ref()) {
         // Without the detected hardware, setup would take the image's (a VM's): no half-installed
         // system left to start from.
         // The disk the name still means, checked as it was before writing (`by_name`).
-        let now = match by_name(d, true).and_then(|mut f| clear(&mut f, bytes, d.bytes)) {
-            Ok(()) => format!("{} was cleared again: it holds no system.", d.name),
-            Err(_) => format!("{} may hold part of TorqOS: install again before starting from it.", d.name),
-        };
-        bail!("{e:#}\n{now}");
+        let cleared = by_name(d, true).and_then(|mut f| clear(&mut f, bytes, d.bytes)).is_ok();
+        bail!("{}", after_failure(&format!("{e:#}"), &d.name, cleared));
     }
     Ok(d.name.clone())
+}
+
+/// The installer's tools that `write` and `leave` run once the image is on the disk: found before
+/// anything is written (`ready_for_after`), so a missing one costs the disk nothing.
+const AFTER_TOOLS: &[&str] = &["blockdev", "blkid", "cp", "rm"];
+
+/// Those of `names` that are not an executable file in `bin`.
+fn missing_tools(bin: &Path, names: &[&str]) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    names
+        .iter()
+        .filter(|n| !std::fs::metadata(bin.join(n)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .map(|n| n.to_string())
+        .collect()
+}
+
+/// What the steps after the write need that can be known without the new disk: each of their tools
+/// is there (`bin`), and a folder to mount the disk at can be made. Fails before anything is written.
+fn ready_for_after(bin: &Path, name: &str) -> Result<()> {
+    let missing = missing_tools(bin, AFTER_TOOLS);
+    if !missing.is_empty() {
+        bail!("the installer lacks {} (needed once the image is written): nothing was written to {name}", missing.join(", "));
+    }
+    tempfile::tempdir().with_context(|| format!("making a place to mount the new disk (nothing was written to {name})"))?;
+    Ok(())
+}
+
+/// What to tell the person when something failed after the image began to go on `name`: the state of
+/// the disk (`cleared`: it was cleared again, or clearing it failed) and what to do. The installer
+/// starts over by itself and a new install erases the whole disk again, so choosing it again is safe.
+fn after_failure(error: &str, name: &str, cleared: bool) -> String {
+    if cleared {
+        format!("{error}\n{name} was cleared again: it holds no system, and TorqOS cannot start from it. Nothing else was changed. The installer starts over: choose {name} again to retry.")
+    } else {
+        format!(
+            "{error}\n{name} may hold part of TorqOS, with no hardware file for this machine: do not start from it. The installer starts over: choose {name} again, which erases it afresh, or another disk. If this keeps failing, turn the machine off and check the disk and its cable."
+        )
+    }
 }
 
 /// The installed system finds its file systems by their labels (`file-systems.nix`): another disk
@@ -597,8 +646,7 @@ fn write(image: &Path, bytes: u64, sha: &str, d: &Disk) -> Result<()> {
     let checked = wrote.and_then(|()| read_back(d, bytes, sha));
     if let Err(e) = checked {
         let cleared = clear(&mut out, bytes, d.bytes);
-        let now = if cleared.is_ok() { format!("{name} was cleared again: it holds no system.") } else { format!("{name} may hold part of TorqOS: install again before starting from it.") };
-        bail!("{e:#}\n{now}");
+        bail!("{}", after_failure(&format!("{e:#}"), name, cleared.is_ok()));
     }
     Ok(())
 }
@@ -678,9 +726,9 @@ fn kept(src: &mut impl Read, bytes: u64, sha: &str, mut progress: impl FnMut(u64
     Ok(n == bytes && hex(h) == sha)
 }
 
-/// Detect this machine's hardware and leave it in the new disk's root, for setup.
-fn detect(d: &Disk) -> Result<()> {
-    println!("  Detecting this machine's hardware ...");
+/// Leave this machine's hardware file (`file`, detected before the write) on the new disk, for setup,
+/// with what its first build needs (`carried`, read before the write: `carried_for_first_build`).
+fn leave(d: &Disk, file: &str, carried: Option<&(String, Vec<u8>)>) -> Result<()> {
     // The kernel reads the new partition table: once udev, which reads it too when a written disk
     // is closed, is done with it (until then the disk is busy).
     // A device elsewhere that never settles only delays this (as it does the installer's start,
@@ -702,8 +750,6 @@ fn detect(d: &Disk) -> Result<()> {
     settle();
     // The record's file system, by its label, among this disk's partitions only: each checked to be one
     // of the disk written, and from then on used as what was opened, not by its name.
-    // A file system by its label, among this disk's partitions only: each checked to be one of the disk
-    // written, and from then on used as what was opened, not by its name.
     let own = |want: &str, what: &str| {
         (1..=16)
             .map(|n| format!("/dev/{}", partition(&d.name, n)))
@@ -713,12 +759,6 @@ fn detect(d: &Disk) -> Result<()> {
             .with_context(|| format!("TorqOS's {what} is not on {} after writing it", d.name))
     };
     let record = own(TORQ_LABEL, "record file system")?;
-    let detected = tool("nixos-generate-config", &["--show-hardware-config", "--no-filesystems"])?;
-    let file = hardware_file(&detected, &found(Path::new("/sys")), &read_meta("file-systems.nix")?)?;
-    // What a first boot builds from (ADR-048 5), where this installer carries it; none on a platform
-    // it is not computed for.
-    let first = Path::new(FIRST_BUILD);
-    let carried = first.join("store-paths").is_file().then(|| std::fs::read_to_string(first.join("store-paths"))).transpose().context("reading what the installer carries")?;
     on(&record, "ext4", None, d, "record file system", |at| {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let put = |rel: &str, bytes: &[u8]| -> Result<()> {
@@ -730,22 +770,43 @@ fn detect(d: &Disk) -> Result<()> {
             Ok(())
         };
         put(DETECTED, file.as_bytes()).context("writing the detected hardware to the new disk")?;
-        if carried.is_some() {
-            let reg = std::fs::read(first.join("registration")).context("reading the carried paths' registration")?;
-            put(REGISTRATION, &reg).context("writing the carried paths' registration to the new disk")?;
+        if let Some((_, reg)) = carried {
+            put(REGISTRATION, reg).context("writing the carried paths' registration to the new disk")?;
         }
         Ok(())
     })?;
-    if let Some(paths) = carried {
+    if let Some((paths, _)) = carried {
         let root = own(ROOT_LABEL, "root file system")?;
         on(&root, "btrfs", Some(c"subvol=@"), d, "root file system", |at| {
             println!("  Copying what this machine's first build needs ...");
-            let n = carry(&paths, Path::new("/"), &at.join("nix/store"))?;
+            let n = carry(paths, Path::new("/"), &at.join("nix/store"))?;
             println!("  {n} added to the new disk's store.");
             Ok(())
         })?;
     }
     Ok(())
+}
+
+/// What a first boot builds from (ADR-048 5), where this installer carries it (`first`: `FIRST_BUILD`):
+/// the store paths and the registration, read now with every path checked to be there under `from` (`/`),
+/// so that a copy that would fail on the new disk fails before anything is written. None on a platform
+/// it is not computed for.
+fn carried_for_first_build(first: &Path, from: &Path) -> Result<Option<(String, Vec<u8>)>> {
+    if !first.join("store-paths").is_file() {
+        return Ok(None);
+    }
+    let paths = std::fs::read_to_string(first.join("store-paths")).context("reading the store paths")?;
+    let registration = std::fs::read(first.join("registration")).context("reading the carried paths' registration")?;
+    for p in paths.lines().map(str::trim).filter(|p| !p.is_empty()) {
+        let name = store_name(p)?;
+        from.join("nix/store").join(name).symlink_metadata().with_context(|| format!("{p} is not in this installer's store"))?;
+    }
+    Ok(Some((paths, registration)))
+}
+
+/// The name of a store path (`/nix/store/<name>`), if it is one that `carry` will copy.
+fn store_name(p: &str) -> Result<&str> {
+    p.strip_prefix("/nix/store/").filter(|n| !n.is_empty() && !n.contains('/') && !n.starts_with('.')).with_context(|| format!("{p:?} is not a store path"))
 }
 
 /// `run` with `fs` (a partition of `d`, opened) mounted at a folder of its own, as `fstype` with `data`;
@@ -775,7 +836,7 @@ fn on(fs: &std::fs::File, fstype: &str, data: Option<&std::ffi::CStr>, d: &Disk,
 pub fn carry(paths: &str, from: &Path, store: &Path) -> Result<usize> {
     let mut added = 0;
     for p in paths.lines().map(str::trim).filter(|p| !p.is_empty()) {
-        let name = p.strip_prefix("/nix/store/").filter(|n| !n.is_empty() && !n.contains('/') && !n.starts_with('.')).with_context(|| format!("{p:?} is not a store path"))?;
+        let name = store_name(p)?;
         let to = store.join(name);
         if to.symlink_metadata().is_ok() {
             continue;
@@ -1060,6 +1121,16 @@ mod tests {
         assert!(disks(sys, &busy).unwrap().is_empty());
     }
 
+    /// A disk's name for itself is shown without what would draw on the console: escape sequences'
+    /// control characters, text-direction overrides (KNOWN-GAPS 6zc).
+    #[test]
+    fn a_model_cannot_redraw_the_console() {
+        let t = tempfile::tempdir().unwrap();
+        disk(t.path(), "pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0", "sdb", 60_000_000, "Stick\x1b[2J\x1b[H\r 1  nvme0n1\u{202e}", &[], "8:16");
+        let d = disks(t.path(), &BTreeSet::new()).unwrap();
+        assert_eq!(d[0].model, "Stick[2J[H 1  nvme0n1");
+    }
+
     #[test]
     fn names_and_sizes() {
         assert_eq!(partition("sda", 2), "sda2");
@@ -1125,6 +1196,62 @@ mod tests {
         for bad in ["/etc/shadow", "/nix/store/", "/nix/store/../x", "/nix/store/a/b", "/nix/store/.hidden"] {
             assert!(carry(bad, from.path(), to.path()).is_err(), "{bad}");
         }
+    }
+
+    /// What the first build is carried is read before the write: a missing registration, a path that is not a
+    /// store path and one that is not in the installer's store are each refused then, not found on the new
+    /// disk after the image is on it. No store-paths file (a platform it is not computed for): nothing carried.
+    #[test]
+    fn what_is_carried_is_checked_before_the_write() {
+        let first = tempfile::tempdir().unwrap();
+        let from = tempfile::tempdir().unwrap();
+        assert_eq!(carried_for_first_build(first.path(), from.path()).unwrap(), None);
+        std::fs::create_dir_all(from.path().join("nix/store/aaaa-iwd")).unwrap();
+        std::fs::write(first.path().join("store-paths"), "/nix/store/aaaa-iwd\n\n").unwrap();
+        assert!(carried_for_first_build(first.path(), from.path()).is_err(), "no registration");
+        std::fs::write(first.path().join("registration"), b"reg").unwrap();
+        assert_eq!(carried_for_first_build(first.path(), from.path()).unwrap(), Some(("/nix/store/aaaa-iwd\n\n".to_string(), b"reg".to_vec())));
+        for (bad, why) in [("/nix/store/bbbb-missing\n", "not in the store"), ("/etc/shadow\n", "not a store path")] {
+            std::fs::write(first.path().join("store-paths"), bad).unwrap();
+            assert!(carried_for_first_build(first.path(), from.path()).is_err(), "{why}");
+        }
+    }
+
+    /// A tool the steps after the write run is looked for before it: a missing or non-executable one
+    /// is refused with nothing written, and every tool this file runs after the write is in the list.
+    #[test]
+    fn the_tools_after_the_write_are_checked_before_it() {
+        let bin = tempfile::tempdir().unwrap();
+        for n in AFTER_TOOLS {
+            assert_eq!(missing_tools(bin.path(), &[n]), [n.to_string()], "{n} absent");
+        }
+        let err = ready_for_after(bin.path(), "sda").unwrap_err().to_string();
+        assert!(err.contains("blockdev") && err.contains("nothing was written to sda"), "{err}");
+        for n in AFTER_TOOLS {
+            let p = bin.path().join(n);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            assert_eq!(missing_tools(bin.path(), &[n]), [n.to_string()], "{n} not executable");
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        ready_for_after(bin.path(), "sda").unwrap();
+        // Every `tool("x"` this file calls outside udevadm (whose failure is ignored) and the
+        // tools used before the write is in the list, so a tool added later cannot be forgotten.
+        let src = include_str!("install.rs").split("#[cfg(test)]").next().unwrap();
+        let before = ["zstd", "nixos-generate-config", "udevadm", "systemctl"];
+        for part in src.split("tool(\"").skip(1) {
+            let name = part.split('"').next().unwrap();
+            assert!(AFTER_TOOLS.contains(&name) || before.contains(&name), "{name} is run but not checked");
+        }
+    }
+
+    /// The failure after the write says plainly what the disk holds and what to do, either way.
+    #[test]
+    fn a_failure_after_the_write_says_what_state_the_disk_is_in() {
+        let ok = after_failure("mounting failed", "sda", true);
+        assert!(ok.starts_with("mounting failed\n") && ok.contains("sda was cleared again") && ok.contains("holds no system") && ok.contains("choose sda again to retry"), "{ok}");
+        let bad = after_failure("mounting failed", "sda", false);
+        assert!(bad.contains("may hold part of TorqOS") && bad.contains("do not start from it") && bad.contains("erases it afresh") && bad.contains("another disk"), "{bad}");
+        assert!(!bad.contains("was cleared again"));
     }
 
     /// Wi-Fi is found by a wireless interface, or by a PCI device of the wireless class before its driver

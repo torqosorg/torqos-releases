@@ -90,11 +90,12 @@ pub fn pending(entries: &[Entry]) -> Vec<Scheduled> {
         .collect()
 }
 
-/// `data`, marked as what applied it with no person there, if something did: the run of a schedule
-/// (`("scheduled", <its entry>)`), or a person's trust (`("trust", <its grant>)`, session.rs).
-pub fn note(mut data: serde_json::Value, by: Option<(&str, u64)>) -> serde_json::Value {
-    if let Some((key, seq)) = by {
-        data[key] = seq.into();
+/// `data`, marked as applied with no person there, if it was: by the run of a schedule (`scheduled`, its
+/// entry). (An entry from before phase 2 of ADR-055 may say `trust` the same way, a grant of session trust:
+/// nothing writes that any more.)
+pub fn note(mut data: serde_json::Value, scheduled: Option<u64>) -> serde_json::Value {
+    if let Some(seq) = scheduled {
+        data["scheduled"] = seq.into();
     }
     data
 }
@@ -195,16 +196,15 @@ impl<'a> Scheduler<'a> {
         if b.find_child("applied", "proposal", proposal_seq)?.is_some() {
             bail!("proposal {proposal_seq} was already applied");
         }
-        // Read step by step, by the person, at the time: not something to leave to a timer.
-        if p.body.tainted {
-            bail!("refused: proposal {proposal_seq} came from a session that read untrusted content; apply it yourself");
+        if let Some(d) = b.find_child("declined", "proposal", proposal_seq)? {
+            bail!("refused: proposal {proposal_seq} was declined (#{}): it is never applied", d.body.seq);
         }
-        // One that could cut the machine off is applied as a commit confirmed: no one is there at its time to confirm.
-        if crate::session::cuts_off(&p).is_some() {
-            bail!("refused: proposal {proposal_seq} could lose the network or the screen: it is applied confirmed, by a person who is there");
+        // Read step by step, by the person, at the time: not something to leave to a timer.
+        if crate::read_first(&p) {
+            bail!("refused: proposal {proposal_seq} is an agent's, or was made from untrusted text: it is read and applied by a person who is there, not at a set time");
         }
         // Refused now, not at its time (where applying checks it again).
-        crate::policy::check_secret_rules(p.body.data["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()), approved_by)?;
+        crate::policy::check_personal(p.body.data["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()), approved_by)?;
         let base = p.body.data["base"].as_str().context("refused: a scheduled change says the commit it was prepared against (its base)")?.to_string();
         let diff = b.proposal_text(&p, "diff")?;
         // On a configuration moved on from its base, only if it still does exactly what was shown
@@ -271,7 +271,7 @@ impl<'a> Scheduler<'a> {
         if let Some(why) = self.refusal(&s)? {
             return self.refuse(&s, &why).map(Some);
         }
-        match b.apply_locked(&lock, s.proposal, &by, false, None, Some(("scheduled", s.seq))) {
+        match b.apply_locked(&lock, s.proposal, &by, false, None, Some(s.seq)) {
             Ok(e) => Ok(Some(e)),
             Err(e) if e.downcast_ref::<Busy>().is_some() => Err(e),
             // A refusal of apply's own (the proposal no longer does what was judged, say), or a
@@ -317,16 +317,16 @@ impl<'a> Scheduler<'a> {
     fn approver_gone(&self, s: &Scheduled, p: &Entry) -> Result<Option<String>> {
         let by = s.approved_by.as_deref().unwrap_or_default();
         let read = |f: &std::path::Path| std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()));
-        let who = match crate::socket::account(by, &read(&self.passwd)?, &read(&self.group)?) {
+        let who = match crate::socket::account(by, &read(&self.passwd)?, &read(&self.group)?, &self.b.agent_limits) {
             Ok(w) => w,
             Err(e) => return Ok(Some(format!("its approver is not who they were: {e:#}"))),
         };
-        if who.agent || !who.person {
+        if who.agent_for.is_some() || !who.person {
             return Ok(Some(format!("its approver {by} is not a person's account")));
         }
         let tier: crate::policy::Tier = serde_json::from_value(json!(p.body.tier)).context("the proposal's tier")?;
         let files = p.body.data["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect();
-        if !who.admin && !crate::socket::theirs(by, &crate::socket::Change { tier, files }) {
+        if !who.admin && !crate::socket::theirs(by, &crate::socket::Change { tier, files, standing: false }) {
             return Ok(Some(format!("its approver {by} is no longer an administrator ({})", crate::socket::ADMINS)));
         }
         Ok(None)
@@ -350,28 +350,77 @@ impl<'a> Scheduler<'a> {
         if !policy::user_name_ok(by) {
             bail!("{by:?} is not a person's name");
         }
-        let b = self.b;
-        let lock = Lock::acquire(&b.state_dir)?;
+        let lock = Lock::acquire(&self.b.state_dir)?;
         let Some(s) = self.scheduled()?.into_iter().find(|s| s.seq == seq) else {
             bail!("#{seq} is not a commit scheduled and waiting");
         };
+        self.cancel_locked(&lock, &s, by, &format!("Cancelled the commit scheduled for {}: {}", s.at, s.reason))
+    }
+
+    fn cancel_locked(&self, lock: &Lock, s: &Scheduled, by: &str, reason: &str) -> Result<Entry> {
+        let b = self.b;
         let e = b.ledger.append(NewEntry {
             actor: "user".into(),
             approved_by: Some(by.into()),
             kind: "apply_cancelled".into(),
             tier: s.tier.clone(),
             tainted: false,
-            reason: format!("Cancelled the commit scheduled for {}: {}", s.at, s.reason),
+            reason: reason.into(),
             data: json!({ "proposal": s.proposal, "scheduled": s.seq, "timer": s.timer }),
         })?;
         // The ledger already says it is cancelled, and a run reads the ledger: a timer that cannot be
         // stopped (gone already, say) applies nothing.
         if !self.cancel.is_empty() {
-            if let Err(err) = b.run_command(&lock, "commit-at timer stop", &self.cancel, &[("id", &s.timer.to_string())]) {
+            if let Err(err) = b.run_command(lock, "commit-at timer stop", &self.cancel, &[("id", &s.timer.to_string())]) {
                 eprintln!("note: {err:#} (cancelled all the same: its run finds the cancel in the ledger)");
             }
         }
         Ok(e)
+    }
+
+    /// Decline proposal `proposal_seq` (ADR-051, amended: the owner, 2026-11-10): `by` turns it down, on
+    /// the record (`declined`), and it is never applied after — every apply path refuses it (lib.rs
+    /// `apply_locked`, `schedule` here), and it no longer waits (the agent's cap frees its slot). A commit
+    /// scheduled for it is cancelled first, ledgered as such. Only a proposal still waiting: one applied is
+    /// reverted, not declined; one declined is so already; a refused one never waited. Who may decline is
+    /// the socket's gate (socket.rs): the person whose folder it wholly is, or whose agent proposed it;
+    /// anyone else an administrator, with their password; an agent never.
+    pub fn decline(&self, proposal_seq: u64, by: &str) -> Result<Entry> {
+        if !policy::user_name_ok(by) {
+            bail!("{by:?} is not a person's name");
+        }
+        let b = self.b;
+        let lock = Lock::acquire(&b.state_dir)?;
+        // As schedule and apply do, first (step 5's second review): an interrupted change put right, and a head
+        // the ledger does not hold refused — a decline is ledgered on the record as it is.
+        b.reconcile_locked(&lock, by)?;
+        b.refuse_unledgered_head()?;
+        let p = b.ledger.get(proposal_seq)?;
+        match p.body.kind.as_str() {
+            "proposal" => {}
+            "refused" => bail!("refused: #{proposal_seq} is a refused proposal: it never waited, so there is nothing to decline"),
+            other => bail!("refused: entry #{proposal_seq} is a '{other}', not a proposal"),
+        }
+        if let Some(a) = b.find_child("applied", "proposal", proposal_seq)? {
+            bail!("refused: proposal #{proposal_seq} was applied already (change #{}): `request system revert {}` undoes it", a.body.seq, a.body.seq);
+        }
+        if let Some(d) = b.find_child("declined", "proposal", proposal_seq)? {
+            bail!("refused: proposal #{proposal_seq} was declined already (#{})", d.body.seq);
+        }
+        let mut cancelled = None;
+        for s in self.scheduled()?.into_iter().filter(|s| s.proposal == proposal_seq) {
+            let why = format!("Cancelled the commit scheduled for {}: its proposal #{proposal_seq} was declined", s.at);
+            cancelled = Some(self.cancel_locked(&lock, &s, by, &why)?.body.seq);
+        }
+        b.ledger.append(NewEntry {
+            actor: "user".into(),
+            approved_by: Some(by.into()),
+            kind: "declined".into(),
+            tier: p.body.tier.clone(),
+            tainted: false,
+            reason: format!("Declined proposal #{proposal_seq}: {}", p.body.reason),
+            data: json!({ "proposal": proposal_seq, "files": p.body.data["files"], "cancelled": cancelled }),
+        })
     }
 
     /// At boot: the timers were transient, and are gone. A schedule from an earlier boot whose time
@@ -380,10 +429,18 @@ impl<'a> Scheduler<'a> {
     /// the record, and the others go on. What it ledgered, if anything.
     pub fn resume(&self) -> Result<Vec<Entry>> {
         let b = self.b;
-        let lock = Lock::acquire(&b.state_dir)?;
         let boot = b.boot_id();
+        let earlier = |s: &Scheduled| s.boot_id.is_none() || s.boot_id != boot;
+        // The switch that first adds the boot unit starts it while the apply still holds the lock
+        // (an upgrade from before the unit existed): waiting would fail the unit, and with it the
+        // switch. Nothing from an earlier boot: nothing to do, lock or no lock. None can appear
+        // meanwhile, since a schedule made now carries this boot's ID. The ledger is only read here.
+        if !self.scheduled()?.iter().any(earlier) {
+            return Ok(Vec::new());
+        }
+        let lock = Lock::acquire(&b.state_dir)?;
         let mut out = Vec::new();
-        for s in self.scheduled()?.into_iter().filter(|s| s.boot_id.is_none() || s.boot_id != boot) {
+        for s in self.scheduled()?.into_iter().filter(earlier) {
             let why = match time_of(&s) {
                 Err(e) => format!("{e:#}"),
                 Ok(at) if at <= chrono::Utc::now() => "the machine was not running at its time".into(),

@@ -12,8 +12,29 @@ use std::path::Path;
 
 /// The keys a release may be signed with, as the machine has them (modules/releases.nix).
 pub const SIGNERS: &str = "/etc/torq/release-signers";
-/// Where this machine takes its releases from (modules/releases.nix).
-pub const RELEASES: &str = "/etc/torq/releases.json";
+
+/// The node a lock's root input `name` resolves to: named directly, or by a path through other inputs
+/// (`follows`: `["a", "b"]` is input b of input a). None: no such input, or a path that does not resolve.
+pub fn resolve(lock: &Value, name: &str) -> Option<String> {
+    let root = lock["root"].as_str().unwrap_or("root");
+    resolve_from(lock, root, name, 0)
+}
+
+/// Input `name` of node `node`, followed to the node it is; a path that goes round is cut off.
+fn resolve_from(lock: &Value, node: &str, name: &str, depth: usize) -> Option<String> {
+    if depth > 64 {
+        return None;
+    }
+    match &lock["nodes"][node]["inputs"][name] {
+        // A node of the lock, or nothing: a name with no node is a path that does not resolve.
+        Value::String(n) => lock["nodes"].get(n.as_str()).is_some_and(Value::is_object).then(|| n.clone()),
+        Value::Array(path) => {
+            let root = lock["root"].as_str().unwrap_or("root");
+            path.iter().try_fold(root.to_string(), |at, step| resolve_from(lock, &at, step.as_str()?, depth + 1))
+        }
+        _ => None,
+    }
+}
 
 /// The locked inputs `new` has that `old` does not have as they are: by node name.
 pub fn changed(old: &str, new: &str) -> Result<BTreeMap<String, Value>> {
@@ -28,19 +49,6 @@ pub fn changed(old: &str, new: &str) -> Result<BTreeMap<String, Value>> {
         out.insert(name.clone(), locked.clone());
     }
     Ok(out)
-}
-
-/// The release repository's address, as git fetches it (`https://…`), from the machine's setting.
-pub fn releases_repo(settings: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(settings).ok()?;
-    let url = v["url"].as_str()?.strip_prefix("git+")?;
-    Some(url.split('?').next()?.trim_end_matches('/').to_string())
-}
-
-/// Whether a locked git input is the machine's releases (so must be signed by the release key).
-pub fn is_release(locked: &Value, releases: Option<&str>) -> bool {
-    let norm = |u: &str| u.trim_end_matches('/').trim_end_matches(".git").to_string();
-    locked["type"] == "git" && releases.is_some_and(|r| locked["url"].as_str().map(norm) == Some(norm(r)))
 }
 
 /// The inputs to fetch again, as `builtins.fetchTree` takes them: what locked them, but the hash, which
@@ -129,6 +137,22 @@ mod tests {
     }
 
     #[test]
+    fn a_root_input_resolves_to_its_node_however_named() {
+        let l = json!({"root": "root", "nodes": {
+            "root": {"inputs": {"torq": "torq_2", "x": "x", "via": ["x", "y"], "loop": ["loop"], "gone": ["x", "nope"]}},
+            "torq_2": {}, "x": {"inputs": {"y": "z"}}, "z": {}
+        }});
+        assert_eq!(resolve(&l, "torq").as_deref(), Some("torq_2"));
+        assert_eq!(resolve(&l, "via").as_deref(), Some("z"), "a follows path");
+        assert_eq!(resolve(&l, "none"), None);
+        let mut dangling = l.clone();
+        dangling["nodes"]["root"]["inputs"]["torq"] = json!("missing");
+        assert_eq!(resolve(&dangling, "torq"), None, "a name with no node");
+        assert_eq!(resolve(&l, "gone"), None, "a path that does not resolve");
+        assert_eq!(resolve(&l, "loop"), None, "a path that goes round");
+    }
+
+    #[test]
     fn what_changed_and_what_is_fetched_again() {
         let torq = json!({ "type": "git", "url": "https://github.com/netstacks/torqos-releases", "rev": "b".repeat(40), "narHash": "sha256-t" });
         let old = lock("sha256-n", torq.clone());
@@ -153,11 +177,7 @@ mod tests {
 
     #[test]
     fn the_releases_and_their_signature() {
-        let r = releases_repo(r#"{"url":"git+https://github.com/netstacks/torqos-releases?ref=stable"}"#);
-        assert_eq!(r.as_deref(), Some("https://github.com/netstacks/torqos-releases"));
-        assert!(is_release(&json!({ "type": "git", "url": "https://github.com/netstacks/torqos-releases.git" }), r.as_deref()));
-        assert!(!is_release(&json!({ "type": "github", "owner": "netstacks", "repo": "torqos" }), r.as_deref()));
-        assert!(!is_release(&json!({ "type": "git", "url": "https://example.com/other" }), r.as_deref()));
+        // Which inputs are the releases: torq_wire::releases, the broker's rule and torqcli's (tested there).
         assert!(ssh_signed("tree t\ngpgsig -----BEGIN SSH SIGNATURE-----\n x\n -----END SSH SIGNATURE-----\n\nmsg\n"));
         assert!(!ssh_signed("tree t\ngpgsig -----BEGIN PGP SIGNATURE-----\n x\n\nmsg\n"));
         assert!(!ssh_signed("tree t\n\ngpgsig -----BEGIN SSH SIGNATURE-----\n"), "in the message is not a signature");

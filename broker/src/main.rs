@@ -32,8 +32,11 @@ struct Cli {
     schedule_cmd: Option<String>,
     commit_at_cmd: Option<String>,
     commit_at_cancel_cmd: Option<String>,
+    check_cmd: Option<String>,
     current_system: Option<PathBuf>,
     system_profile: Option<PathBuf>,
+    /// The agent account a request is for (ADR-051 3): the socket adds it, from the kernel's answer.
+    agent: Option<String>,
     json: bool,
     cmd: Cmd,
 }
@@ -46,9 +49,6 @@ enum Cmd {
     SessionStart,
     SessionTaint { id: String, source: String },
     SessionShow { id: String },
-    TrustGrant { minutes: u32, approved_by: String },
-    TrustRevoke { approved_by: String },
-    Trust,
     Show { seq: u64 },
     Apply { seq: u64, approved_by: String, confirm_tainted: bool, confirm: Option<u32> },
     Confirm { approved_by: String },
@@ -56,6 +56,7 @@ enum Cmd {
     Schedule { seq: u64, at: String, approved_by: String },
     RunScheduled { timer: u64 },
     CancelScheduled { seq: u64, approved_by: String },
+    Decline { seq: u64, approved_by: String },
     Scheduled,
     ResumeScheduled,
     Revert { seq: u64, approved_by: String },
@@ -84,8 +85,14 @@ enum Cmd {
     SecretDelete { name: String, user: Option<String>, approved_by: String },
     SecretShow { name: String, user: Option<String>, approved_by: String },
     Secrets,
-    SecretUse { name: String, user: Option<String>, host: String, client_port: Option<u16>, server_port: Option<u16>, session: Option<String>, grant: Option<String>, ssh: bool },
+    SecretUse { name: String, user: Option<String>, host: String, client_port: Option<u16>, server_port: Option<u16>, session: Option<String>, grant: Option<String>, ssh: bool, reason: Option<String>, waiting: Option<u64> },
+    SecretGrant { name: String, user: Option<String>, minutes: u32, replace: bool, approved_by: String },
+    SecretRevoke { name: Option<String>, user: Option<String>, approved_by: String },
+    SecretGrants,
+    SecretWaiting { approved_by: String },
+    SecretAnswer { n: u64, approved: bool, rest: bool, place: String, approved_by: String },
     SecretAgent { client_port: u16, server_port: u16, session: Option<String> },
+    SecretModelKey { agent: String, provider: String },
     AdoptKey { url: String },
     AdoptInspect { url: String },
     Adopt { url: String, own: PathBuf, head: String, tip: String, user: String },
@@ -100,6 +107,7 @@ fn command_line() -> clap::Command {
     let flag = |name: &'static str, help: &'static str| Arg::new(name).long(name).action(ArgAction::SetTrue).help(help);
     let by = || Arg::new("approved-by").long("approved-by").required(true);
     let seq = || Arg::new("seq").required(true).value_parser(value_parser!(u64));
+    let agent = || Arg::new("agent").long("agent").help("The agent account this is for (torq-agent-<person>; the socket adds it, from the kernel's answer): its proposals and sessions are judged by the person it serves.");
     Command::new("torq-broker")
         .version(env!("CARGO_PKG_VERSION"))
         .about("TorqOS change broker — the only writer of the system config repo.")
@@ -126,6 +134,7 @@ fn command_line() -> clap::Command {
         .arg(opt("schedule-cmd", "TORQ_SCHEDULE_CMD", "Schedule `{broker} expire-confirm {seq}` after `{seconds}` [default: a transient systemd timer]."))
         .arg(opt("commit-at-cmd", "TORQ_COMMIT_AT_CMD", "`commit at`: arm the timer that runs `{broker} run-scheduled {id}` at `{at}` [default: a transient systemd timer]."))
         .arg(opt("commit-at-cancel-cmd", "TORQ_COMMIT_AT_CANCEL_CMD", "`commit at`: stop schedule `{id}`'s timer [default: systemctl stop torq-commit-at-{id}.timer]."))
+        .arg(opt("check-cmd", "TORQ_CHECK_CMD", "Check an agent's proposal before it is recorded: `{tree}`, the git tree the change leaves; one line of JSON on its output [default: torq --check-tree in a transient unit, as torq-check]."))
         .arg(path(
             "current-system",
             "TORQ_CURRENT_SYSTEM",
@@ -155,33 +164,27 @@ fn command_line() -> clap::Command {
                 .arg(Arg::new("diff").long("diff").required(true).value_parser(value_parser!(PathBuf)))
                 .arg(Arg::new("reason").long("reason").required(true))
                 .arg(Arg::new("actor").long("actor").default_value("user").value_parser(["user", "agent"]))
-                .arg(flag("tainted", "The proposing session ingested untrusted content (web, email, downloads): only adds to what the broker's record of the session says."))
+                .arg(flag("tainted", "The change was made from untrusted content (web, email, downloads): the one who applies it is asked to confirm that. An agent's proposal is always marked so."))
                 .arg(Arg::new("base").long("base").help("The commit this change was prepared against: refused if the configuration has moved on."))
-                .arg(Arg::new("session").long("session").help("The agent's session (session-start): the proposal is tainted as the broker's record of it says; an agent's proposal without one is tainted.")),
+                .arg(Arg::new("session").long("session").help("The agent's session (session-start): the proposal's entry carries what the session reported reading."))
+                .arg(agent()),
         )
-        .subcommand(Command::new("session-start").about("The agent starts a session (ADR-042): its record kept by the broker (ledgered in the proposals that cite it); its id printed."))
+        .subcommand(Command::new("session-start").about("The agent starts a session (ADR-042): its record kept by the broker (ledgered in the proposals that cite it); its id printed.").arg(agent()))
         .subcommand(
             Command::new("session-taint")
-                .about("The agent's session read untrusted text: marked tainted for good (nothing clears it).")
+                .about("The agent's session read untrusted text: added to its record for good (nothing clears it).")
                 .arg(Arg::new("id").required(true))
-                .arg(Arg::new("source").long("source").required(true).help("What it read: a tool's name.")),
+                .arg(Arg::new("source").long("source").required(true).help("What it read: a tool's name."))
+                .arg(agent()),
         )
         .subcommand(Command::new("session").about("The broker's record of one of the agent's sessions.").arg(Arg::new("id").required(true)))
-        .subcommand(
-            Command::new("trust-grant")
-                .about("Session trust (ADR-042): for the next MINUTES (at most 60), the agent's untainted user-tier proposals in the approver's own folder apply without asking; ledgered.")
-                .arg(Arg::new("minutes").long("minutes").required(true).value_parser(value_parser!(u32)))
-                .arg(by()),
-        )
-        .subcommand(Command::new("trust-revoke").about("End the approver's trust in the agent now (ledgered).").arg(by()))
-        .subcommand(Command::new("trust").about("The trust that holds now: whose, and until when."))
         .subcommand(Command::new("show").about("Show a proposal or applied change.").arg(seq()))
         .subcommand(
             Command::new("apply")
                 .about("Approve and apply a proposal: commit, rebuild, ledger.")
                 .arg(seq())
                 .arg(by())
-                .arg(Arg::new("confirm-tainted").long("confirm-tainted").action(ArgAction::SetTrue))
+                .arg(Arg::new("confirm-tainted").long("confirm-tainted").action(ArgAction::SetTrue).help("The one applying it has read it: needed for a proposal the ledger marks tainted (every one of an agent's, and one made from untrusted text)."))
                 .arg(Arg::new("confirm").long("confirm").value_name("MINUTES").value_parser(value_parser!(u32)).help(
                     "Commit confirmed: activate without making it the boot default, and roll it back unless `confirm` runs within this many minutes (a reboot rolls it back too).",
                 )),
@@ -202,6 +205,7 @@ fn command_line() -> clap::Command {
         )
         .subcommand(Command::new("run-scheduled").about("Apply the commit scheduled with this timer id, or refuse it on the record (its timer runs this).").arg(Arg::new("id").required(true).value_parser(value_parser!(u64))))
         .subcommand(Command::new("cancel-scheduled").about("Cancel a scheduled commit (its `apply_scheduled` entry): ledgered, its timer stopped.").arg(seq()).arg(by()))
+        .subcommand(Command::new("decline").about("Decline a waiting proposal (ADR-051, amended): ledgered as declined, never applied after by any path; a commit scheduled for it is cancelled.").arg(seq()).arg(by()))
         .subcommand(Command::new("scheduled").about("The commits scheduled and waiting for their time."))
         .subcommand(Command::new("resume-scheduled").about("At boot: arm again the timers of commits scheduled before the restart; refuse those whose time passed meanwhile."))
         .subcommand(Command::new("revert").about("Undo one applied change: a new commit that reverts it, rebuild, ledger.").arg(seq()).arg(by()))
@@ -235,8 +239,29 @@ fn command_line() -> clap::Command {
         .subcommand(Command::new("backups").about("The backups the configuration declares (ADR-038): whether each has its key, the snapshots its repository holds, and how it last ran. Read only."))
         .subcommand(Command::new("backup-key").about("Keep a declared backup's key (its passphrase, read from a file) root's alone, outside the config repo, where its passwordFile points; ledgered without the key.").arg(Arg::new("name").long("name").required(true)).arg(Arg::new("key-file").long("key-file").required(true).value_parser(value_parser!(PathBuf))).arg(by()))
         .subcommand(Command::new("backup-restore").about("Put a path back from a declared backup (ADR-038): restic restores it where only root can reach it, then its owner writes it, what is there set aside; ledgered.").arg(Arg::new("name").long("name").required(true)).arg(Arg::new("snapshot").long("snapshot").help("A snapshot's id [default: latest].")).arg(Arg::new("path").long("path").required(true)).arg(by()))
-        .subcommand(Command::new("secret-use").about("For the secrets daemon alone (ADR-052): one use of a secret, judged by its rule, the caller read from the kernel's table of the loopback connection (or from the grant of its agent socket); its value printed.").arg(Arg::new("name").long("name").required(true)).arg(Arg::new("user").long("user")).arg(Arg::new("host").long("host").required(true)).arg(Arg::new("client-port").long("client-port").value_parser(value_parser!(u16))).arg(Arg::new("server-port").long("server-port").value_parser(value_parser!(u16))).arg(Arg::new("session").long("session")).arg(Arg::new("grant").long("grant").conflicts_with_all(["client-port", "server-port", "session"])).arg(Arg::new("ssh").long("ssh").action(ArgAction::SetTrue).help("A signature for SSH to the host, not an HTTPS request")))
+        .subcommand(Command::new("secret-use").about("For the secrets daemon alone (ADR-052): one use of a secret, judged by its rule, the caller read from the kernel's word of the loopback connection (or from the grant of its agent socket); its value printed, or {\"waiting\": N} for a use that waits for its person, which is asked about again with --waiting N.").arg(Arg::new("name").long("name").required(true)).arg(Arg::new("user").long("user")).arg(Arg::new("host").long("host").required(true)).arg(Arg::new("client-port").long("client-port").value_parser(value_parser!(u16))).arg(Arg::new("server-port").long("server-port").value_parser(value_parser!(u16))).arg(Arg::new("session").long("session")).arg(Arg::new("grant").long("grant").conflicts_with_all(["client-port", "server-port", "session"])).arg(Arg::new("ssh").long("ssh").action(ArgAction::SetTrue).help("A signature for SSH to the host, not an HTTPS request")).arg(Arg::new("reason").long("reason").help("The agent's own words for what the use is for: shown to the person asked as the agent's, one cleaned line")).arg(Arg::new("waiting").long("waiting").value_parser(value_parser!(u64)).help("The number this very use was told it waits under: how it stands now")))
+        .subcommand(
+            Command::new("secret-grant")
+                .about("The approver lets their own agent use one secret without asking, whatever it reads meanwhile (ADR-051, ADR-052 4): the secret (--name; --user: their own, else the system's) for MINUTES (1 to 480); ledgered.")
+                .arg(Arg::new("name").long("name").required(true))
+                .arg(Arg::new("user").long("user"))
+                .arg(Arg::new("minutes").long("minutes").value_parser(value_parser!(u32)).required(true))
+                .arg(Arg::new("replace").long("replace").action(ArgAction::SetTrue).help("End the approver's grant of the same thing that holds already, in the same step that makes this one (a grant refused leaves it as it was)"))
+                .arg(by()),
+        )
+        .subcommand(
+            Command::new("secret-revoke")
+                .about("End the approver's grants of secret uses now (ledgered): of one secret (--name; --user: their own, else the system's, as secret-grant reads it), or with no name, every one they gave.")
+                .arg(Arg::new("name").long("name"))
+                .arg(Arg::new("user").long("user").requires("name"))
+                .arg(by()),
+        )
+        .subcommand(Command::new("secret-grants").about("The grants of secret uses that hold now: whose, what each covers, and until when."))
+        .subcommand(Command::new("secret-waiting").about("The agent's uses of secrets that wait for the approver's answer.").arg(by()))
+        .subcommand(Command::new("secret-approve").about("Approve the waiting use SEQ, once (only the person whose agent asks; ledgered).").arg(Arg::new("seq").required(true).value_parser(value_parser!(u64))).arg(Arg::new("where").long("where").default_value("terminal")).arg(by()))
+        .subcommand(Command::new("secret-deny").about("Deny the waiting use SEQ (only the person whose agent asks; ledgered).").arg(Arg::new("seq").required(true).value_parser(value_parser!(u64))).arg(Arg::new("rest-of-session").long("rest-of-session").action(ArgAction::SetTrue).help("And do not ask again about this secret in this session")).arg(Arg::new("where").long("where").default_value("terminal")).arg(by()))
         .subcommand(Command::new("secret-agent").about("For the secrets daemon alone (ADR-052): an SSH agent socket granted to the one connected (read from the kernel), and the keys it may use (public halves only).").arg(Arg::new("client-port").long("client-port").required(true).value_parser(value_parser!(u16))).arg(Arg::new("server-port").long("server-port").required(true).value_parser(value_parser!(u16))).arg(Arg::new("session").long("session")))
+        .subcommand(Command::new("secret-model-key").about("For the model proxy alone (ADR-059): the key of a provider's models for an agent's account, the person's own before the machine's, as {\"key\": {\"secret\", \"value\"}}, or {\"none\": {\"why\"}}.").arg(Arg::new("agent-account").long("agent-account").required(true)).arg(Arg::new("provider").long("provider").required(true)))
         .subcommand(Command::new("secrets").about("The secrets that have a value (ADR-052): whose, and their names. Never a value."))
         .subcommand(Command::new("secret-set").about("Keep a secret's value (read from a file) encrypted, root's alone, outside the config repo: the system's, or with --user a person's own; ledgered without the value.").arg(Arg::new("name").long("name").required(true)).arg(Arg::new("user").long("user")).arg(Arg::new("value-file").long("value-file").required(true).value_parser(value_parser!(PathBuf))).arg(by()))
         .subcommand(Command::new("secret-delete").about("Delete a secret's value (its rule stays the configuration's): ledgered.").arg(Arg::new("name").long("name").required(true)).arg(Arg::new("user").long("user")).arg(by()))
@@ -273,9 +298,6 @@ fn parse_cli() -> Cli {
         "session-start" => Cmd::SessionStart,
         "session-taint" => Cmd::SessionTaint { id: s(sub, "id").unwrap_or_default(), source: s(sub, "source").unwrap_or_default() },
         "session" => Cmd::SessionShow { id: s(sub, "id").unwrap_or_default() },
-        "trust-grant" => Cmd::TrustGrant { minutes: sub.get_one::<u32>("minutes").copied().unwrap_or_default(), approved_by: by(sub) },
-        "trust-revoke" => Cmd::TrustRevoke { approved_by: by(sub) },
-        "trust" => Cmd::Trust,
         "apply" => Cmd::Apply {
             seq: seq(sub).unwrap_or_default(),
             approved_by: by(sub),
@@ -287,6 +309,7 @@ fn parse_cli() -> Cli {
         "schedule" => Cmd::Schedule { seq: seq(sub).unwrap_or_default(), at: s(sub, "at").unwrap_or_default(), approved_by: by(sub) },
         "run-scheduled" => Cmd::RunScheduled { timer: *sub.get_one::<u64>("id").unwrap_or(&0) },
         "cancel-scheduled" => Cmd::CancelScheduled { seq: seq(sub).unwrap_or_default(), approved_by: by(sub) },
+        "decline" => Cmd::Decline { seq: seq(sub).unwrap_or_default(), approved_by: by(sub) },
         "scheduled" => Cmd::Scheduled,
         "resume-scheduled" => Cmd::ResumeScheduled,
         "revert" => Cmd::Revert { seq: seq(sub).unwrap_or_default(), approved_by: by(sub) },
@@ -304,8 +327,15 @@ fn parse_cli() -> Cli {
         "fetch-incoming" => Cmd::FetchIncoming,
         "backups" => Cmd::Backups,
         "secrets" => Cmd::Secrets,
-        "secret-use" => Cmd::SecretUse { name: s(sub, "name").unwrap_or_default(), user: s(sub, "user"), host: s(sub, "host").unwrap_or_default(), client_port: sub.get_one::<u16>("client-port").copied(), server_port: sub.get_one::<u16>("server-port").copied(), session: s(sub, "session"), grant: s(sub, "grant"), ssh: sub.get_flag("ssh") },
+        "secret-use" => Cmd::SecretUse { name: s(sub, "name").unwrap_or_default(), user: s(sub, "user"), host: s(sub, "host").unwrap_or_default(), client_port: sub.get_one::<u16>("client-port").copied(), server_port: sub.get_one::<u16>("server-port").copied(), session: s(sub, "session"), grant: s(sub, "grant"), ssh: sub.get_flag("ssh"), reason: s(sub, "reason"), waiting: sub.get_one::<u64>("waiting").copied() },
+        "secret-grant" => Cmd::SecretGrant { name: s(sub, "name").unwrap_or_default(), user: s(sub, "user"), minutes: sub.get_one::<u32>("minutes").copied().unwrap_or_default(), replace: sub.get_flag("replace"), approved_by: by(sub) },
+        "secret-revoke" => Cmd::SecretRevoke { name: s(sub, "name"), user: s(sub, "user"), approved_by: by(sub) },
+        "secret-grants" => Cmd::SecretGrants,
+        "secret-waiting" => Cmd::SecretWaiting { approved_by: by(sub) },
+        "secret-approve" => Cmd::SecretAnswer { n: seq(sub).unwrap_or_default(), approved: true, rest: false, place: s(sub, "where").unwrap_or_default(), approved_by: by(sub) },
+        "secret-deny" => Cmd::SecretAnswer { n: seq(sub).unwrap_or_default(), approved: false, rest: sub.get_flag("rest-of-session"), place: s(sub, "where").unwrap_or_default(), approved_by: by(sub) },
         "secret-agent" => Cmd::SecretAgent { client_port: *sub.get_one::<u16>("client-port").unwrap_or(&0), server_port: *sub.get_one::<u16>("server-port").unwrap_or(&0), session: s(sub, "session") },
+        "secret-model-key" => Cmd::SecretModelKey { agent: s(sub, "agent-account").unwrap_or_default(), provider: s(sub, "provider").unwrap_or_default() },
         "secret-set" => Cmd::SecretSet { name: s(sub, "name").unwrap_or_default(), user: s(sub, "user"), value_file: p(sub, "value-file").unwrap_or_default(), approved_by: by(sub) },
         "secret-delete" => Cmd::SecretDelete { name: s(sub, "name").unwrap_or_default(), user: s(sub, "user"), approved_by: by(sub) },
         "secret-show" => Cmd::SecretShow { name: s(sub, "name").unwrap_or_default(), user: s(sub, "user"), approved_by: by(sub) },
@@ -332,8 +362,10 @@ fn parse_cli() -> Cli {
         schedule_cmd: s(&m, "schedule-cmd"),
         commit_at_cmd: s(&m, "commit-at-cmd"),
         commit_at_cancel_cmd: s(&m, "commit-at-cancel-cmd"),
+        check_cmd: s(&m, "check-cmd"),
         current_system: p(&m, "current-system"),
         system_profile: p(&m, "system-profile"),
+        agent: sub.try_get_one::<String>("agent").ok().flatten().cloned(),
         json: m.get_flag("json"),
         cmd,
     }
@@ -399,6 +431,7 @@ fn settings(cli: &mut Cli) -> Result<Settings> {
         schedule: cli.schedule_cmd.clone(),
         commit_at: cli.commit_at_cmd.clone(),
         commit_at_cancel: cli.commit_at_cancel_cmd.clone(),
+        check: cli.check_cmd.clone(),
         current_system: cli.current_system.clone(),
         system_profile: cli.system_profile.clone(),
     };
@@ -425,7 +458,10 @@ fn run(mut cli: Cli, via: Option<String>, caller: Option<String>) -> Result<()> 
         .with_backup_restore(&s.restore)
         .with_people(&s.people)
         .with_agent_limits(&s.agent)
+        .with_check(&s.check, torq_broker::check::WAIT, torq_broker::check::TURN)
+        .as_agent(cli.agent.as_deref())
         .with_remote(s.remote.as_deref())
+        .with_nix_cache(s.home.join(".cache/nix"))
         // On a real machine the rollback uses the old system's own commands (its etc/torq/broker.json).
         .with_anchor_settings(config::running_as_root());
     b.ledger.set_via(via, caller);
@@ -433,15 +469,15 @@ fn run(mut cli: Cli, via: Option<String>, caller: Option<String>) -> Result<()> 
     // afterwards (ADR-036): best-effort, never failing the command.
     let writes = matches!(
         cli.cmd,
-        Cmd::Init | Cmd::Setup | Cmd::Password { .. } | Cmd::Propose { .. } | Cmd::Apply { .. } | Cmd::Confirm { .. } | Cmd::SessionStart | Cmd::SessionTaint { .. } | Cmd::TrustGrant { .. } | Cmd::TrustRevoke { .. }
-            | Cmd::ExpireConfirm { .. } | Cmd::Schedule { .. } | Cmd::RunScheduled { .. } | Cmd::CancelScheduled { .. } | Cmd::ResumeScheduled | Cmd::Revert { .. } | Cmd::Reconcile { .. } | Cmd::Repair { .. } | Cmd::RemoteClear { .. } | Cmd::RestoreData { .. } | Cmd::Acknowledge { .. } | Cmd::SnapshotTake { .. } | Cmd::SnapshotDelete { .. } | Cmd::BackupKey { .. } | Cmd::BackupRestore { .. } | Cmd::SecretSet { .. } | Cmd::SecretDelete { .. } | Cmd::SecretShow { .. }
+        Cmd::Init | Cmd::Setup | Cmd::Password { .. } | Cmd::Propose { .. } | Cmd::Apply { .. } | Cmd::Confirm { .. } | Cmd::SessionStart | Cmd::SessionTaint { .. } | Cmd::SecretGrant { .. } | Cmd::SecretRevoke { .. } | Cmd::SecretAnswer { .. }
+            | Cmd::ExpireConfirm { .. } | Cmd::Schedule { .. } | Cmd::RunScheduled { .. } | Cmd::CancelScheduled { .. } | Cmd::Decline { .. } | Cmd::ResumeScheduled | Cmd::Revert { .. } | Cmd::Reconcile { .. } | Cmd::Repair { .. } | Cmd::RemoteClear { .. } | Cmd::RestoreData { .. } | Cmd::Acknowledge { .. } | Cmd::SnapshotTake { .. } | Cmd::SnapshotDelete { .. } | Cmd::BackupKey { .. } | Cmd::BackupRestore { .. } | Cmd::SecretSet { .. } | Cmd::SecretDelete { .. } | Cmd::SecretShow { .. }
     );
     let _push = writes.then_some(PushAfter(&b, b.ledger.read_all().map_or(0, |l| l.len())));
     let sched = torq_broker::at::Scheduler::new(&b, &s.commit_at, &s.commit_at_cancel);
     match cli.cmd {
         Cmd::Serve => unreachable!("served before the settings are read"),
         Cmd::RemoteKey => {
-            let r = b.remote()?.context("no remote is set: `torq remote url <ssh url>` first (a system change)")?;
+            let r = b.remote()?.context("no remote is set: in torqcli: `configure; set torq remote url <ssh url>; commit` first (a system change)")?;
             let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
             let key = r.public_key(host.trim())?;
             if json {
@@ -550,7 +586,7 @@ fn run(mut cli: Cli, via: Option<String>, caller: Option<String>) -> Result<()> 
         }
         Cmd::Secrets => println!("{}", serde_json::to_string(&b.kept_secrets())?),
         // Always JSON, as show is: the value for the daemon to put in one request, and nothing else.
-        Cmd::SecretUse { name, user, host, client_port, server_port, session, grant, ssh } => {
+        Cmd::SecretUse { name, user, host, client_port, server_port, session, grant, ssh, reason, waiting } => {
             no_core()?;
             use torq_broker::secrets::{Owner, Use};
             // Who: the kernel's answer for the loopback connection, or the grant of the agent socket it came through
@@ -564,8 +600,25 @@ fn run(mut cli: Cli, via: Option<String>, caller: Option<String>) -> Result<()> 
                 _ => anyhow::bail!("refused: a use names its connection (--client-port and --server-port) or its grant"),
             };
             let u = Use { owner: Owner::of(user.as_deref())?, name, host, actor, session, ssh };
-            let g = b.use_secret(&u)?;
+            let g = match waiting {
+                Some(n) => b.resume_use(&u, n)?,
+                None => b.begin_use(&u, reason.as_deref().unwrap_or_default())?,
+            };
+            // A use that waits for its person says so, with its number: the daemon asks again about it.
+            let g = match g {
+                torq_broker::secrets::Used::Granted(g) => g,
+                torq_broker::secrets::Used::Waiting(n) => {
+                    println!("{}", json!({ "waiting": n }));
+                    return Ok(());
+                }
+            };
             println!("{}", json!({ "value": g.value, "header": g.header, "prefix": g.prefix, "known": g.known, "actor": u.actor }));
+        }
+        // Always JSON, as secret-use is: the value for the model proxy, which alone may ask (the socket's gate), and nothing else.
+        Cmd::SecretModelKey { agent, provider } => {
+            no_core()?;
+            let provider = torq_wire::secrets::Provider::from_word(&provider).with_context(|| format!("refused: {provider:?} is not a model's service TorqOS keeps a key for"))?;
+            println!("{}", serde_json::to_string(&b.model_key(&agent, provider)?)?);
         }
         Cmd::SecretAgent { client_port, server_port, session } => {
             let (actor, uid) = connected(client_port, server_port)?;
@@ -613,23 +666,13 @@ fn run(mut cli: Cli, via: Option<String>, caller: Option<String>) -> Result<()> 
             println!("set up: change #{} (commit {})", e.body.seq, e.body.data["commit"].as_str().unwrap_or_default());
         }
         Cmd::Propose { diff, reason, actor, tainted, base, session } => {
-            let e = b.propose_in(base.as_deref(), &diff, &reason, actor, tainted, session.as_deref())?;
-            // Under a person's trust, applied now (session.rs): the proposal stands either way.
-            let trusted = torq_broker::session::apply_trusted(&b, &e);
-            if json {
-                let mut v = serde_json::to_value(&e)?;
-                match &trusted {
-                    Ok(Some(a)) => v["trust_applied"] = serde_json::to_value(a)?,
-                    Ok(None) => {}
-                    Err(err) => v["trust_error"] = format!("{err:#}").into(),
-                }
-                println!("{v}");
-                return Ok(());
+            // A person's proposal is no agent's, whatever it says (the socket adds --agent only with --actor agent).
+            if actor == Actor::User && cli.agent.is_some() {
+                anyhow::bail!("refused: --agent goes with --actor agent");
             }
-            match &trusted {
-                Ok(Some(a)) => println!("applied under {}'s trust as change #{}", printable(a.body.approved_by.as_deref().unwrap_or("?")), a.body.seq),
-                Ok(None) => {}
-                Err(err) => println!("not applied under trust: {}", printable(&format!("{err:#}"))),
+            let e = b.propose_in(base.as_deref(), &diff, &reason, actor, tainted, session.as_deref())?;
+            if json {
+                return print_entry(&e);
             }
             println!("proposal #{} · tier: {} · actor: {}{}", e.body.seq, e.body.tier, e.body.actor,
                 if e.body.tainted { " · TAINTED" } else { "" });
@@ -647,19 +690,46 @@ fn run(mut cli: Cli, via: Option<String>, caller: Option<String>) -> Result<()> 
             Some(r) => println!("{}", serde_json::to_string(&r)?),
             None => anyhow::bail!("no such session"),
         },
-        Cmd::TrustGrant { minutes, approved_by } => {
-            let e = torq_broker::session::grant(&b, &approved_by, minutes)?;
+        Cmd::SecretGrant { name, user, minutes, replace, approved_by } => {
+            use torq_broker::session::{grant_secret, Covers};
+            // A person's own secret is the approver's own, and no one else's: whose, the socket says from the kernel.
+            if user.as_deref().is_some_and(|u| u != approved_by) {
+                anyhow::bail!("refused: a grant is of one's own secrets, or the system's: not another person's");
+            }
+            let e = grant_secret(&b, &approved_by, Covers { name, system: user.is_none() }, minutes, replace)?;
             if json {
                 return print_entry(&e);
             }
             println!("{} (ledger #{}): until {}", printable(&e.body.reason), e.body.seq, e.body.data["until"].as_str().unwrap_or("?"));
         }
-        Cmd::TrustRevoke { approved_by } => match (torq_broker::session::revoke(&b, &approved_by)?, json) {
-            (e, true) => println!("{}", json!({ "revoked": e })),
-            (Some(e), false) => println!("{} (ledger #{})", printable(&e.body.reason), e.body.seq),
-            (None, false) => println!("{} has no trust in the agent to revoke", printable(&approved_by)),
-        },
-        Cmd::Trust => println!("{}", json!({ "trust": torq_broker::session::active(&b.ledger.read_all()?) })),
+        Cmd::SecretRevoke { name, user, approved_by } => {
+            // A person's own secret is the approver's own, as a grant of one is: whose, the socket says from the kernel.
+            if user.as_deref().is_some_and(|u| u != approved_by) {
+                anyhow::bail!("refused: a grant is ended by the person who gave it: not another person's");
+            }
+            let ended = torq_broker::session::revoke_secrets(&b, &approved_by, &which_grants(name, user.is_some()))?;
+            if json {
+                println!("{}", json!({ "revoked": ended }));
+                return Ok(());
+            }
+            for e in &ended {
+                println!("{} (ledger #{})", printable(&e.body.reason), e.body.seq);
+            }
+            if ended.is_empty() {
+                println!("{} has no such grant to revoke", printable(&approved_by));
+            }
+        }
+        Cmd::SecretGrants => {
+            println!("{}", json!({ "grants": torq_broker::session::active(&b.ledger.read_all()?) }));
+        }
+        Cmd::SecretWaiting { approved_by } => println!("{}", json!({ "waiting": b.waiting_asks(&approved_by)? })),
+        Cmd::SecretAnswer { n, approved, rest, place, approved_by } => {
+            let e = b.answer_ask(n, &approved_by, approved, rest, &place)?;
+            if json {
+                return print_entry(&e);
+            }
+            println!("{} (ledger #{})", printable(&e.body.reason), e.body.seq);
+        }
         Cmd::Show { seq } => {
             let mut e = b.ledger.get(seq)?;
             // A proposal's diff and what it does, from beside the ledger, as if they were in it: what a
@@ -724,6 +794,13 @@ fn run(mut cli: Cli, via: Option<String>, caller: Option<String>) -> Result<()> 
                 return print_entry(&e);
             }
             println!("{} (ledger #{})", printable(&e.body.reason), e.body.seq);
+        }
+        Cmd::Decline { seq, approved_by } => {
+            let e = sched.decline(seq, &approved_by)?;
+            if json {
+                return print_entry(&e);
+            }
+            println!("{} (ledger #{}): it is never applied", printable(&e.body.reason), e.body.seq);
         }
         Cmd::Scheduled => println!("{}", json!({ "scheduled": sched.scheduled()? })),
         Cmd::ResumeScheduled => {
@@ -809,8 +886,6 @@ fn run(mut cli: Cli, via: Option<String>, caller: Option<String>) -> Result<()> 
                         "torn": s.torn,
                         "store_modified": s.store_modified,
                         "remote_alarm": s.remote_alarm.as_ref().map(|a| json!({ "at": a.at, "why": a.why })),
-                        // A person's trust in the agent, while it holds: shown, not a problem.
-                        "trust": torq_broker::session::active(&b.ledger.read_all().unwrap_or_default()),
                     })
                 );
                 std::process::exit(if s.busy.is_some() { BUSY } else if problems.is_empty() { OK } else { REFUSED });
@@ -862,18 +937,11 @@ fn plain_file(path: &Path, max: u64, what: &str) -> Result<String> {
     Ok(s)
 }
 
-/// Ledger text and proposed diffs are written by whoever proposed, the agent included, and must not
-/// be able to make one thing look like another on a terminal (escape sequences, carriage returns,
-/// bidi overrides — "Trojan Source" — invisible characters). Show those as visible escapes.
-/// (The CLI's `history::clean` does the same; keep the two in step.)
-fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}' | '\u{061c}' | '\u{00ad}' | '\u{feff}'
-            | '\u{fe00}'..='\u{fe0f}' | '\u{e0000}'..='\u{e007f}'
-            | '\u{3164}' | '\u{ffa0}' | '\u{2800}' | '\u{115f}' | '\u{1160}')
-}
+// Ledger text and proposed diffs are written by whoever proposed, the agent included, and must not
+// be able to make one thing look like another on a terminal (escape sequences, carriage returns,
+// bidi overrides — "Trojan Source" — invisible characters). Show those as visible escapes: which
+// characters is torq-wire's one table, the CLI's `history::clean` too.
+use torq_wire::clean::hidden;
 
 /// One line: every hidden character escaped, newlines included.
 fn printable(s: &str) -> String {
@@ -911,21 +979,64 @@ fn no_core() -> Result<()> {
 }
 
 /// Who holds the client end of the loopback connection from `client` to the secrets daemon at `server`, by the
-/// kernel's own table (ADR-052): that account and its uid. Both ends are read: the other must be the daemon's.
+/// kernel's own word (ADR-052): that account and its uid. Both ends are asked for: the other must be the daemon's.
+/// Each is the one socket with exactly those two ends, 127.0.0.1 at both (`torq_wire::peer`, as the model proxy
+/// names its caller: one question of the kernel, whatever else is open). The daemon is not taken at its word for
+/// who asks: even a daemon that lied could use a secret only for someone connected to it.
 fn connected(client: u16, server: u16) -> Result<(String, u32)> {
-    use torq_broker::secrets::uid_of_connection;
+    use torq_wire::peer::uid_of_loopback;
     use torq_wire::secrets::{DAEMON, PORT};
     if server != PORT {
         anyhow::bail!("refused: a use is of a connection to the secrets daemon's port ({PORT})");
     }
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
-    let tables = format!("{}{}", read("/proc/net/tcp"), read("/proc/net/tcp6"));
     let (passwd, group) = (read("/etc/passwd"), read("/etc/group"));
-    let account = |uid: u32| torq_broker::socket::caller(uid, &passwd, &group).map(|c| c.name);
-    let daemon = uid_of_connection(&tables, server, client).map(account).transpose()?;
+    // Only the account's name is wanted: whom an agent serves is not read here (no agent map is passed).
+    let account = |uid: u32| torq_broker::socket::caller(uid, &passwd, &group, &Default::default()).map(|c| c.name);
+    let asked = |local: u16, remote: u16| uid_of_loopback(local, remote).context("asking the kernel who holds the connection");
+    let daemon = asked(server, client)?.map(account).transpose()?;
     if daemon.as_deref() != Some(DAEMON) {
         anyhow::bail!("refused: no connection from 127.0.0.1:{client} to the secrets daemon");
     }
-    let uid = uid_of_connection(&tables, client, server).context("refused: the connection has gone")?;
+    let uid = asked(client, server)?.context("refused: the connection has gone")?;
     Ok((account(uid)?, uid))
+}
+
+/// Which grants `secret-revoke` ends: one secret's (`own`: the approver's own of that name, else the system's, as
+/// `secret-grant` reads the same words), or with no name, every one.
+fn which_grants(name: Option<String>, own: bool) -> torq_broker::session::Ending {
+    use torq_broker::session::Ending;
+    match name {
+        Some(name) => Ending::Secret { name, system: !own },
+        None => Ending::Everything,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use torq_broker::session::Ending;
+
+    /// `secret-revoke` reads whose secret as `secret-grant` does, and takes no line that could mean two things.
+    /// `secret-grant` is of one named secret for minutes: the kinds that went (all secrets, "this session", the
+    /// word for holding under untrusted text) are no arguments any more.
+    #[test]
+    fn secret_revoke_names_one_thing_and_a_grant_is_one_secret_for_minutes() {
+        let read = |args: &[&str]| {
+            let m = command_line().try_get_matches_from(["torq-broker", "secret-revoke"].iter().chain(args).chain(&["--approved-by", "dev"])).map_err(|e| e.kind())?;
+            let (_, sub) = m.subcommand().expect("a command");
+            Ok::<_, clap::error::ErrorKind>(which_grants(sub.get_one::<String>("name").cloned(), sub.get_one::<String>("user").is_some()))
+        };
+        assert_eq!(read(&[]), Ok(Ending::Everything));
+        assert_eq!(read(&["--name", "gh"]), Ok(Ending::Secret { name: "gh".into(), system: true }));
+        assert_eq!(read(&["--name", "gh", "--user", "dev"]), Ok(Ending::Secret { name: "gh".into(), system: false }));
+        for no in [&["--all"][..], &["--user", "dev"]] {
+            assert!(read(no).is_err(), "{no:?}");
+        }
+        let grant = |args: &[&str]| command_line().try_get_matches_from(["torq-broker", "secret-grant"].iter().chain(args).chain(&["--approved-by", "dev"])).is_ok();
+        assert!(grant(&["--name", "gh", "--minutes", "60"]) && grant(&["--name", "gh", "--user", "dev", "--minutes", "60", "--replace"]));
+        for no in [&["--all", "--minutes", "60"][..], &["--name", "gh", "--session"], &["--name", "gh", "--minutes", "60", "--tainted-too"], &["--name", "gh"], &["--minutes", "60"]] {
+            assert!(!grant(no), "{no:?}");
+        }
+    }
 }

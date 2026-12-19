@@ -1,9 +1,76 @@
 # AI layer
 
-**Status (2026-11-11): experimental. M5 (ADR-034) is built in part: the account (ADR-035, ADR-041), doctor mode, proposals and session trust (ADR-042) exist and are in v0.3.x. Doctor is off by default, no model ships, and no real model has ever been tried (the tests use a scripted endpoint). The resident agent, torq-mcp and ADR-051 are not on main: they are parked on branch `work/agents` until after 0.4.0-rc1.**
-Everything built so far (the broker as the only writer, actors, tiers, the ledger) was built so
-this could be added without a bypass. The agent is an *account*, `torq-agent`, whose identity the
-kernel vouches for (`SO_PEERCRED`) — never a flag the caller sets.
+**Status (2026-12-10): experimental, and not released.** Since ADR-064 TorqOS **is** the internal agent's harness: a
+small Rust program (`agent/src/service/`) that asks a model by API key (Anthropic, OpenAI, OpenRouter, an
+administrator's OpenAI-compatible address) or the local model (`torq-llm`), always through the model proxy. Claude
+Code and opencode are no longer run as the agent (ADR-055 and ADR-058, as amended): people run them in their own
+accounts, or isolated in projects (ADR-062). Every proposal from an agent waits for its person, who reads it and
+approves it, one by one. Only a stand-in model has answered the agent so far (unit tests and VM tests); this page says
+what exists now; how it came to be is in `docs/DECISIONS.md` (ADR-041, 042, 051, 055, 064).
+
+Everything built before (the broker as the only writer, actors, tiers, the ledger) was built so that an agent
+could be added without a bypass. Each person's agent is an *account* of its own, `torq-agent-<person>`
+(ADR-051 3: `torq.agent.people`, the owner by default), whose identity the kernel vouches for
+(`SO_PEERCRED`), never a flag the caller sets. The broker knows which agent serves whom from its map in
+/etc/torq/broker.json: an account is an agent only if the map names it and its uid is no person's.
+
+## What it is made of
+
+1. **The fence.** The agent runs as its own account, in a sandbox: its own home, a read-only system, no person's
+   home, no privilege, its network closed but for the model proxy. It cannot change the system; it can propose a change.
+2. **The harness** (`torq-agent@<person>.service`, ADR-064). One question at a time, it asks the model the
+   configuration names (`torq agent provider`, `torq agent model`; `/etc/torq/agent-service.json`), runs the tools the
+   model calls, and streams the answer to `torq ask`, the agent's window and the applet. Its tools are a closed set:
+   TorqOS's own (configuration, alarms, ledger, hardware, option docs, the journal where allowed, `propose_change`),
+   `run_command` (`sh -c` in its sandbox, 30 s and 1 MiB at most, ended at Stop), and `read_file` / `edit_file`.
+3. **Your files, by your yes.** The agent cannot see `/home` (`ProtectHome`). For a file there, it sends
+   `FileRequest` on the person's socket; the person's own program (`torq ask`, the window, the applet) shows the path,
+   reason and exact edit and, only on yes, reads or edits that one file as the person and answers `FileResponse`.
+   Traversal, links out of the home and sensitive folders (`~/.ssh`, `~/.gnupg`, `~/.config/torq`, …) are refused on
+   both sides; `/etc` and the configuration are never edited (the agent proposes instead).
+4. **The model proxy** (`torq-model-proxy`, ADR-057, ADR-059, ADR-064). Every request the agent makes of its model
+   passes through it: it adds the person's API key (a TorqOS secret the agent never sees: `x-api-key` for Anthropic,
+   `Authorization: Bearer` for the OpenAI-compatible ones), refuses requests that would have the model's service reach
+   the network for the agent while the agents' web is closed, and records each request for the person. It is also
+   the only thing the agent's account reaches on the network.
+5. **TorqOS as tools for other programs** (`torq-mcp`): the same closed tool set as an MCP server, for a program a
+   person runs as their agent with `torq agent run`.
+
+## One agent per person (ADR-051 3)
+
+- **Its account:** `torq-agent-<person>`, a static system user in its own group, no password, no login, no
+  other group, its home `/var/lib/torq-agent-<person>` (0700, its own). No agent reads another's home. There
+  is one account for each person's agent, and no other.
+- **What it may propose:** packages only in its own person's folder (`users/<person>/packages.json`), never
+  another person's; settings only as `torq.agent.mayPropose.settings` allows (the machine's list, the same
+  for every agent). `torq.*` is never the agent's: its own provider, model and journal access are there. A
+  refusal is ledgered with the agent account that tried.
+- **Limits** (proposals waiting, refusals ledgered, sessions started and kept) are counted per agent, so one
+  person's agent cannot crowd out another's.
+- **`torq agent run`** runs the caller's own agent (the account of sudo's `SUDO_UID`, which the launcher's
+  rule never lets a caller set), never one the caller names; a person with none is told so, and so is
+  someone who is not an administrator (the launcher's sudo rule is the administrators' group's; torqcli says
+  it in one sentence before sudo would). A restore from a backup into any agent's folder is refused. With the
+  agent's service running, `--share` holds it still (systemd's freezer) through the walk. A folder shared is
+  inside the person's home, never the home itself, and never a hidden folder directly under it or anything
+  inside one (`~/.ssh`, `~/.config`: keys, sign-ins and settings live there).
+- **Its service** (ADR-051 3, ADR-064): `torq-agent@<person>.service`, reached only by that person (`torq ask
+  "<question>"`, the agent's window and applet). It is there where a model's service is chosen (`torq agent
+  provider`) and runs TorqOS's harness as `torq-agent-<person>`, in a sandbox at least as strict as `torq agent
+  run`'s: its own home and no other, no runtime directory, a /tmp and a /dev/shm of its own, no privilege, the rest
+  of the system read-only. Stop cancels the model's request and kills any command it runs; the next question
+  continues the conversation; so does closing the window or the terminal that asked. Forget deletes the
+  conversation (`agent/src/service/kept.rs`), and the next question starts a new one. A proposal's number, as the
+  agent's tool reports it, is looked up in the ledger before it is shown as one to apply, by the window and by
+  `torq ask`.
+- **Instructions for your agent** (the owner, 2026-11-15): a text of the person's own that their agent is
+  always given. It lives in the person's home, `~/.config/torq/agent-instructions.md` (at most 16 KiB of
+  plain text; `torq agent instructions [edit | clear]`, or the Agent page's **Edit…**). The agent cannot
+  read or write it (it has no way into the home, and `~/.config/torq` is refused to file requests), so nothing it
+  read can rewrite what it is instructed. The person's own programs read it: torqcli's client sends it with
+  every question (`instructions`, a field of the Ask), and the harness puts it in the system prompt under the line
+  "[Standing instructions from the person this agent works for]". A file that is too long, not text, or a link is
+  not used, and the person is told so where the answer is shown.
 
 ## What it is for
 
@@ -11,61 +78,82 @@ Three things a person says to their machine; each is an acceptance test (ROADMAP
 
 | | The agent does | The gate |
 |---|---|---|
-| "Fix my wifi." | reads logs and hardware (doctor), proposes a system-tier change | the person's one answer; `commit confirmed`, so it reverts itself if the machine does not come back |
-| "Build me an application for this." | writes and builds it in the person's home, installs it through the tree (ADR-037, rung 3) | none: user tier; every step a ledger line; `rollback` undoes it |
-| "Watch while I try it." | screenshots and input through the compositor's protocols | the person's session; nothing of the broker's |
+| "Fix my wifi." | reads logs and hardware (TorqOS's tools), proposes a system-tier change | the person's one answer; `commit confirmed`, so it reverts itself if the machine does not come back |
+| "Build me an application for this." | writes and builds it in the folder the person shared, proposes installing it through the tree (ADR-037, rung 3) | the person's answer to the proposal; a ledger line; `rollback` undoes it |
+| "Watch while I try it." | screenshots and input through the compositor's protocols (not built) | the person's session; nothing of the broker's |
 
-In order: **doctor mode** (read, explain, propose nothing; built, ADR-042: `torq doctor "<question>"`), **proposals** (built: `torq agent propose "<ask>"`), **session trust** (built: `request system agent trust <minutes>`; "for
-the next hour, user-tier changes without asking" — ledgered, revertible, never for system tier).
-On a desktop the approval is a dialog with the owner's password, the one thing a program in the
-owner's shell does not have; in a terminal it is torqcli's prompt, the same text.
+On a desktop the approval of a system change is a dialog with the owner's password, the one thing a program
+in the owner's shell does not have; in a terminal it is torqcli's prompt, the same text.
 
 ## Components
 
 | Component | Privilege | Language | Role |
 |---|---|---|---|
-| `torq-agent` (`agent/`, `torq-doctor`) | unprivileged, sandboxed (`torq agent run`) | Rust | Talks to the model (OpenAI-compatible chat API), calls its read-only tools; later *proposes* changes (ADR-042) |
-| MCP tool servers (`torq-mcp`) | unprivileged, read-mostly | Rust | Typed access per subsystem. Not built on main: planned, parked on `work/agents` |
+| `torq-agent@<person>.service` (`agent/`: `torq-agent-service`), as `torq-agent-<person>` (ADR-064) | unprivileged, systemd's hardening, Landlock scopes and a socket-family filter; socket-activated, its socket the person's alone, SO_PEERCRED checked | Rust | TorqOS's agent: asks the configured model through the model proxy, runs its closed tool set (TorqOS's tools, a bounded shell in its sandbox, files of the person's by their yes), streams the answer; `stop` cancels the model request and any command; `forget` deletes the conversation. Keeps the conversation (bounded, aged out by `torq agent history days`) in its state directory |
+| `torq-mcp` (`agent/`), as `torq-agent-<person>` | unprivileged, the launcher's sandbox | Rust | TorqOS's tools as an MCP server (ADR-051 7), for a program a person runs as their agent with `torq agent run` |
 | `torq-broker` | privileged (root, minimal) | Rust | Only writer of the config repo; tiers, commits, rebuild, rollback, ledger |
-| Model runtime | unprivileged (DynamicUser) | llama.cpp (`llama-server`, a unix socket) | Local inference; or a remote endpoint as a setting (ADR-042) |
+| The checker: `torq --check-tree`, as `torq-check` (ADR-056) | unprivileged, a locked account of its own, in a transient unit with no network, no home and bounded memory and time | Rust (torqcli's own check) | Evaluates the tree an agent's proposal leaves, before the broker records it: valid, not valid (refused), or not checked (recorded, and said) |
+| `torq-model-proxy` (`proxy/`), as `torq-model-proxy` (ADR-057) | unprivileged, a locked account of its own; a unit that can write the record and nothing else; listens on 127.0.0.1 only | Rust (hyper, rustls) | Passes each request of an agent's to the model's service as it came and records it for the person; allows or refuses each site an agent asks for, by the owner's settings; names its caller from the kernel |
 | torqcli | the person's | Rust | Shows proposals, diffs and the ledger; a person approves at a terminal |
+
+The model runs at the provider's service, or on this machine as `torq-llm` (ADR-061); either way only through the model proxy.
 
 ## Permission tiers
 
 | Tier | Examples | Requirement |
 |---|---|---|
 | `observe` | read logs, hardware info, settings, config repo | automatic, still ledgered |
-| `user` | one user's *data* files: today `users/<name>/packages.json` (apps); later themes, dotfiles. Never a `.nix` module (that is `system`, wherever it lives) | approve once per category; /home snapshot first |
+| `user` | one user's *data* files: today `users/<name>/packages.json` (apps); later themes, dotfiles. Never a `.nix` module (that is `system`, wherever it lives) | the person's approval, for each proposal; /home snapshot first |
 | `system` | services, drivers, kernel params, packages | always preview + explicit approval; commit + generation |
 | `forbidden` | AI permissions, ledger, Secure Boot keys, firmware password, disabling audit | **never** via agent; user-only, at a terminal |
 
-## Taint tracking
+## An agent's proposals always wait
 
-Any agent session that has ingested untrusted content (logs, device names, the ledger, configuration
-values; web pages, email, downloaded files) is marked **tainted**. Tainted sessions cannot use
-"approve once" shortcuts: every `user` or `system` action requires explicit per-step approval
-with the taint source displayed.
+The broker cannot see what a program run as an agent reads: the web, a file it fetched, what its model was
+told. So it treats everything an agent proposes as possibly steered by text someone else wrote:
 
-Built (ADR-042 6, amended): the taint is the **broker's**. TorqOS's agent starts its session at the
-broker and reports each tainting read there before the model sees it; the broker keeps the record in
-its own state directory, where the agent cannot write, and nothing clears it. The ledger holds a
-session where a proposal cites it: the proposal's entry carries the session and what tainted it.
-A proposal names its session and is tainted as the broker's record says;
-one that names no session — any other program run as the agent — is tainted. `request system apply`
-says what the session read; session trust never covers a tainted proposal. The broker holds what it
-is told, and cannot see what a program reads. So taint is reported by TorqOS's own doctor and held by the broker; a different program run as the agent (Claude Code under `torq agent run`, say) can open a session and simply not report, and its proposals then look untainted. Taint is a defence against a prompt injection reaching TorqOS's own doctor, not against a hostile program running as the agent. What bounds that is the rest of the design (trust is a person's own folder, at most 60 minutes, never the system tier): KNOWN-GAPS 6zq.
+- Every proposal of an agent's is marked in the ledger (the entry's `tainted` field, the ledger's own word
+  from v0, kept because the ledger's bytes never change) and waits for a person. No apply happens without one:
+  there is no setting, grant or kind of session that applies an agent's proposal by itself. Session trust
+  ("for the next hour, user-tier changes without asking", ADR-042 7) existed until phase 2 of ADR-055 and
+  only TorqOS's own loop could earn it; it was removed with the loop.
+- An apply of such a proposal must say that the person looked (`--confirm-tainted` at the broker; torqcli
+  asks in words, TorqOS Settings shows the proposal's page). A `commit at` refuses it: it is applied by a
+  person who is there.
+- A person reads where it comes from in plain words, at torqcli's apply prompt and on the Proposals page:
+  "Your agent proposed this" (to anyone else, "<person>'s agent proposed this"), and which of TorqOS's tools
+  it reported reading with ("the system's log, the record of changes"), with
+  the advice to judge the change itself and not the reason given for it.
+- **Sessions.** A program of the agent's (torq-mcp) starts a session at the broker; the broker keeps its
+  record in its own state directory, where the agent cannot write. Every session is marked from its start
+  (`agent-program`: one whose reading the broker cannot see), and what the program reports reading is added
+  (a tool's name), for good. A proposal that names its session carries that list in its ledger entry. One
+  agent never cites or reports into another's session. The same sessions count and bound an agent's uses of
+  secrets (ADR-052 4).
+- **What this means for secrets** (ADR-052 4, amended 2026-11-16): the broker cannot see what an agent has
+  read, so each use of a secret by an agent asks its person, each time. Two things let a use through unasked,
+  each for one named secret and each given with the person's password: the secret's own rule saying
+  `without-asking` (a person's own secret only), or a grant of that secret for some minutes (`request system
+  secret allow <name> for <minutes>`). There is no other word for when a person is asked and no other kind of
+  grant; a rule or a ledger from before is read as what it did then (`first-use` and `never` as `each-use`,
+  `never-even-tainted` as `without-asking`; the grants of the kinds that went as none).
+
+A person's own proposal is marked the same way only if the one who made it says so (`torq-broker propose
+--tainted`, the root path).
 
 ## Ledger format (v0)
 
 Append-only JSON Lines at `/var/lib/torq/state/ledger.jsonl`, owned by the broker.
 Entry kinds: `init`, `proposal`, `applied`, `apply_failed`, `reverted`, `revert_failed`,
-`interrupted`, `repaired`, `confirmed`, `rolled_back` (an unconfirmed `commit confirmed`), and a
-person's `trust_granted`, `trust_revoked`, `trust_expired`
-(failures and restores carry `restored: true|false` — see ADR-008).
+`interrupted`, `repaired`, `confirmed`, `rolled_back` (an unconfirmed `commit confirmed`), `declined` (a
+waiting proposal turned down), and a person's `trust_granted`, `trust_revoked` and `trust_expired`, which
+today are leave for their agent to use one secret without asking (`data.covers`: `secret <name>`; a ledger
+from before 2026-11-16 may also say `all-secrets`, and `proposals` from before phase 2 of ADR-055: neither is
+honoured). Failures and restores carry `restored: true|false` (ADR-008).
 
 ```json
 {"seq":1042,"ts":"2026-10-30T15:20:11Z","actor":"agent","approved_by":"casey",
- "kind":"applied","tier":"user","tainted":false,
+ "kind":"applied","tier":"user","tainted":true,
  "reason":"User asked for night light at sunset",
  "data":{"proposal":1041,"commit":"8f3a2c1…","files":["desktop.nix"]},
  "prev_hash":"…","hash":"…"}
@@ -78,6 +166,16 @@ person's `trust_granted`, `trust_revoked`, `trust_expired`
   checks the other: `status` does that cross-check (KNOWN-GAPS 2); `verify` alone does not, and cannot detect
   truncation of the newest entries except against a remote copy of the ledger (ADR-036; built, off by default).
 - Built, opt-in: the ledger and configuration pushed to a remote after every change (ADR-036). Not built: anchoring in a TPM NV index or an external witness.
+- **Words from before phase 2.** A ledger written before 2026-11-16 can hold what no broker writes any more:
+  a `trust_granted` that covers proposals (`covers: proposals`, or no `covers` at all), its `trust_revoked`
+  and `trust_expired`, an `applied` entry with `data.trust` (the grant it was applied under), `data.resident`,
+  a caller named `torq-resident-<person>`, and sessions' `tainted_by` naming `not-the-resident-agent`,
+  `coding-tool`, `local-tcp-model`, `model-socket-open` or `model-unknown`. An entry's kind and data are
+  free text to `verify`, which checks the chain: such a ledger verifies as it always did
+  (`wire/tests/fixtures/before-phase-2.jsonl`, written by the old broker, is held to that). Such a grant is
+  honoured by nothing; torqcli shows those entries with the reasons they were written with, says of such a grant
+  that it no longer holds, treats an agent's proposal left unmarked as an agent's, and reads the old
+  session words as "your agent proposed this".
 
 ## Change lifecycle
 
@@ -85,16 +183,34 @@ person's `trust_granted`, `trust_revoked`, `trust_expired`
 2. Broker validates: diff applies cleanly, touches only allowed paths for its tier, tier ≤ allowed.
    Paths are what the diff actually changes (applied to a scratch index): both sides of a
    rename, raw names — so renames, deletions and quoted names cannot dodge the forbidden tier.
+   An agent's proposal that passed is then checked (ADR-056): an agent's account is refused at the Nix
+   daemon, so its torqcli evaluates nothing; the broker writes the scratch index as a git tree and has
+   `torq --check-tree <tree>` evaluate it as the account `torq-check`, the broker's lock let go meanwhile
+   and everything vetted again after. Valid: recorded, with the tree and the warnings. Not valid (and the
+   configuration as it is valid, asked again each time: nothing is kept between checks): refused, ledgered,
+   one plain line back. Could not be checked (a failure that is not the change's among them): recorded,
+   and the agent and the person are both told. A person's own change is checked by their own torqcli, as
+   before.
 3. Preview shown; approval collected (torqcli at a terminal, or the desktop's dialog). Who approves is the uid the kernel reports on the broker's socket, never a flag; `--approved-by` is taken only on the root recovery path (`sudo torq-broker`).
 4. `apply` — snapshot data (ADR-038), commit, build and switch, ledger append, push and anchor
    (ADR-036). (Signing on the machine is not the defence — ADR-035; the anchor is.)
 5. `revert <seq>` (`request system revert` in torqcli) — a new commit that reverses one applied change, rebuild, ledger append. Going back to an earlier whole configuration is `rollback <n>` in torqcli, which loads it into the candidate to commit.
 
+Or, instead of 3–4, `decline` (ADR-051, amended): a person turns a waiting proposal down — `declined` in the
+ledger (who; the proposal), a commit at scheduled for it cancelled first, and from then on no path applies it
+(apply, commit confirmed, commit at) and it no longer waits. The person whose own folder it is,
+or whose agent proposed it, declines without a password; anyone else, an administrator with theirs; an agent
+never.
+
 ## Tool inventory
 
-Built (doctor mode, ADR-042, `agent/src/tools.rs`; all read-only): `read_journal`,
-`hardware_facts`, `show_configuration`, `show_ledger`, `show_alarms`, `nixos_option_docs`. All but
-the option docs return untrusted text (a configuration value too) and
-taint the session. In propose mode (ADR-042 6): `propose_change`, structured words of the tree, a
-proposal through torqcli as the agent.
+Built (`agent/src/tools.rs`, offered by `torq-mcp`, ADR-051 7): six that only read, `read_journal`,
+`hardware_facts`, `show_configuration`, `show_ledger`, `show_alarms`, `nixos_option_docs`; and
+`propose_change`, structured words of the tree, a proposal through torqcli as the agent. All but the option
+docs return untrusted text (a configuration value too): what they return is cleaned, cut, marked as data and
+not instructions, and the read is reported to the broker before a word of it is returned. Each tool has its
+tier (`tools.rs`, `Tool::tier`): the six read-only ones `observe`, `propose_change` `propose` (the change's own
+tier is the broker's). `read_journal` is offered only where the owner lets the agents read the system journal
+(`torq agent journal`, off by default: on, every agent account joins `systemd-journal`, so everything run as
+an agent reads every service's and every account's log). Nothing for the screen (ADR-051 6: not built).
 Later: `logs.coredump`, `pkg.search`, `power.status`, `secureboot.status`, `files.read_scoped`.

@@ -37,7 +37,13 @@ rec {
     [ "torq" "broker" ]
     [ "torq" "packages" ]
     [ "torq" "cli" "package" ]
-    [ "torq" "agent" "doctor" "package" ]
+    [ "torq" "agent" "package" ]
+    # The model proxy's own (ADR-057): what it is built from, where it listens. The owner's settings for it
+    # are `torq.agent.network.*`, which are the tree's.
+    [ "torq" "modelProxy" ]
+    # The local model's own (ADR-061): what it runs with, the catalogue of models. The owner's settings for it are
+    # `torq.agent.local.*`, which are the tree's.
+    [ "torq" "localModel" ]
     [ "torq" "schema" ]
     [ "torq" "nixosSchema" ]
     [ "torq" "releases" ]
@@ -53,6 +59,9 @@ rec {
     [ "systemd" "services" "torq-*" ]
     [ "systemd" "timers" "torq-*" ]
     [ "systemd" "units" "torq-*" ]
+    # What runs as a person when they log in (ADR-065): TorqOS's own, never the tree's.
+    [ "systemd" "user" "services" "torq-*" ]
+    [ "systemd" "user" "sockets" "torq-*" ]
     # The broker's door and its password gate (ADR-040): its socket, and the PAM stack that checks the
     # password (the audit of M3, L3).
     [ "systemd" "sockets" "torq-*" ]
@@ -70,6 +79,8 @@ rec {
     [ "environment" "systemPackages" ]
     [ "users" "users" "*" "packages" ]
     [ "users" "users" "*" "flatpaks" ]
+    [ "users" "users" "*" "agent" "project" "*" "folder" ]
+    [ "users" "users" "*" "agent" "project" "*" "harness" ]
     [ "torq" "services" "enabled" ]
   ];
   keptElsewhere = path: builtins.any (pat:

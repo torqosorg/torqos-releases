@@ -4,12 +4,13 @@ One base, two faces (ADR-034): the sysadmin's server as code, and a person's mac
 drive. M1–M2 built the base and the server face. M3–M5 build what the laptop face needs — and
 each of them serves the server face too.
 
-Milestones and releases (2026-11-11): v0.2.0 = M2; v0.3.x = M3 and the agent's non-GUI half (M5's
-doctor, proposals and session trust); 0.4.0 = the desktop (M4) and secrets (ADR-052), in preparation
-and not released. The checkboxes below are the current record; a box is ticked only for what is built,
+Milestones and releases (2026-11-12): v0.2.0 = M2; v0.3.x = M3 and the agent's non-GUI half (M5's
+doctor, proposals and session trust: the doctor and session trust were removed from `main` on 2026-11-16,
+ADR-055 phase 2, and are in those releases only); 0.4.0 = the desktop (M4) and secrets (ADR-052; command line
+only in rc1, a Secrets page in TorqOS Settings after it), its first candidate v0.4.0-rc1 published as a pre-release. The checkboxes below are the current record; a box is ticked only for what is built,
 and a part not built has its own unticked line.
 
-## Milestones (built on x86_64; development on the owner's laptop, full checks on a second machine, ADR-030)
+## Milestones (built on x86_64; development and full checks on the check host: torq5 from 2026-11-15, peterTorq from 2026-12-06, rogertorq since 2026-12-17; the owner's laptop is the try-it-out machine; ADR-030)
 
 ### M1 — The trust loop  ✓ done
 Done in the aarch64 UTM VM on the M4 Mac, which was the dev host at the time (retired, ADR-030):
@@ -126,14 +127,15 @@ first.
       moves it there. v0.1.0 out (2026-11-02), checked from outside. Done: the dev host of the day, installed from
       the image, had its first update move its source from the image's own store path to
       `git+…/torqos-releases?ref=stable` as one ledgered change, and runs a release.*
-- [x] **CI (GitHub Actions):** *test* on pull requests, by hand and in every release (not on every push to `main` since 2026-11-05) (`nix flake check`: tree
+- [x] **CI (GitHub Actions):** *test* on pull requests, by hand and in every release (not on every push to `main` since 2026-11-05) (what `nix flake check` builds, one job for each check since 2026-12-18: tree
       checks and the VM tests, with KVM); *(the `test` workflow, 2026-11-02, with the DCO
       sign-off check on pull requests)* *nixpkgs bump* weekly, as a pull request the tests run
       on *(the `bump` workflow, 2026-11-02: one branch, `bump/nixpkgs`, replaced each week until
       merged)*; *release* on a `v*` tag: the images built on an x86_64 runner (arm64 was built until v0.2.0 and is off now, ADR-030), checksums, a
       GitHub Release, the tagged source copied to the release repo and `stable` moved *(the
-      `release` workflow, 2026-11-02; the key an Actions secret for now, ADR-028)*. The move to the
-      next NixOS release (every six months) stays a person's.
+      `release` workflow, 2026-11-02; the key an Actions secret for now, ADR-028)*. Since 2026-12-12 the
+      bump moves `nixos-unstable` (ADR-045's last amendment): there is no release to move to, and merging a
+      bump stays a person's.
 - [x] **Downloads checked:** each image published with a checksum signed by a TorqOS release key
       (plain files on the release page; checked with `ssh-keygen -Y verify`, nothing to install).
       *(Built with the release, 2026-11-02; INSTALL.md says how.)*
@@ -225,7 +227,7 @@ the answers file, recipes, the installer's other ways, the hardware profiles.
       image's boot from the carried firmware and joined with iwd), the repository offered only online, the restart
       on real hardware from the broker's unit, the failure's cause on screen, the version shown.
 
-### M4 — The desktop as a configuration (ADR-034, ADR-037, ADR-038, ADR-045)  ← largely built, on main, not released
+### M4 — The desktop as a configuration (ADR-034, ADR-037, ADR-038, ADR-045)  ← largely built, in the v0.4.0-rc1 pre-release
 Not a product: a config repo, `torqos-desktop`, loaded on the skeleton. COSMIC, and only COSMIC
 (ADR-045). Needs `torq-wire` (ADR-044) first.
 
@@ -265,41 +267,95 @@ Not a product: a config repo, `torqos-desktop`, loaded on the skeleton. COSMIC, 
       (not torqcli's prompt word for word). Its two open questions settled by the owner.
 - [ ] **Releases carry the desktop configuration** as a second artifact, versioned with TorqOS.
 
-### M5 — The agent (AI-LAYER.md)  ← the non-GUI half is built (v0.3.x), experimental
-Experimental: doctor mode is off by default, no model ships, and no real model has been tried (the
-tests use a scripted endpoint). The resident agent, torq-mcp and ADR-051 are parked on `work/agents`
-until after 0.4.0-rc1. On the account M3 made, over the configuration M4 made. The three scenarios of ADR-034 are the
-acceptance tests, each a VM test.
+### M5 — The agent (AI-LAYER.md)  ← the machine's agent is the person's coding tool (ADR-055, `docs/HARNESS-AS-A-SYSTEM.md`: the plan, and what is done); on main, not released; experimental
+Experimental. Since 2026-11-15 the plan for the agent is `docs/HARNESS-AS-A-SYSTEM.md` (ADR-055): TorqOS writes
+no agent; the person's coding tool (Claude Code first) is the machine's agent, fenced. Its phases and their
+boxes are there. Phase 1 (the bridge) and phase 2 (TorqOS's own loop removed) are on `main` or on their branch,
+not released; no real Claude Code has run inside the agent's unit. What v0.3.x released of M5 is the old loop's
+non-GUI half. Built on the account M3 made, over the configuration M4 made. The three scenarios of ADR-034 are
+the acceptance tests, each a VM test.
 
-- [x] **Doctor mode** (built 2026-11-07 on `work/w3`, ADR-042; `agent/`, `tests/doctor.nix`, green in CI in the v0.3.2 release run;
-      no real model has ever been tried, the tests use a scripted endpoint): `torq doctor "why is my wifi flaky?"` — `torq-doctor` as `torq-agent`, read-only
-      tools only (the journal, hardware, `show configuration`, the ledger, alarms, NixOS option docs);
-      explains, proposes nothing; the session tainted once it reads untrusted text. Local model by
-      default (ADR-005, llama-server on a unix socket); a remote one as a setting.
-- [x] **Proposals**, non-GUI (built 2026-11-07 on `work/w5`, ADR-042 6 as amended; `tests/agent-proposals.nix`, green in CI in the v0.3.2 release run):
-      `torq agent propose "<ask>"` — the doctor with `propose_change`, structured
-      words of the tree, through torqcli as the agent, which proposes and stops; the allow-list enforced
-      at the broker; the taint held by the broker (sessions, `broker/src/session.rs`), sessionless
-      proposals tainted; `request system apply` says why one is tainted; an agent's change to the
-      network, SSH, units, /etc, boot, hardware, the console or the display applied only as a `commit confirmed`.
-- [ ] Proposals, what is not built: the desktop dialog for applying a proposal (M4); a VM test of the doctor's own propose step (KNOWN-GAPS 6zq).
-- [x] **Session trust**, non-GUI (built 2026-11-07 on `work/w5`, ADR-042 7 as amended): `request system
-      agent trust <minutes>` (at most 60, the person's password, their own folder) and `… revoke`;
-      ledgered (grant, each apply under it, revoke, expiry), shown in `show system alarms`, never system
-      tier, never tainted.
+- [x] ~~**Doctor mode**~~ (built 2026-11-07, ADR-042; in v0.3.x). **Removed 2026-11-16** (ADR-055 phase 2):
+      `torq doctor`, `torq-doctor`, the model's settings and the local model's service. Its closed set of
+      read-only tools lives on in `torq-mcp`.
+- [x] **Proposals** (built 2026-11-07 on `work/w5`, ADR-042 6 as amended; as they are since 2026-11-16,
+      `tests/agent-proposals.nix`): `propose_change`, structured words of the tree, through torqcli as the
+      agent, which proposes and stops; the allow-list enforced at the broker; the agent's sessions kept by
+      the broker (`broker/src/session.rs`); every proposal of an agent's marked and waiting for a person;
+      `request system apply` says where one comes from and what the agent had read; an agent's change to the
+      network, SSH, units, /etc, boot, hardware, the console or the display applied only as a `commit
+      confirmed`. The command `torq agent propose` (the old loop's) was removed 2026-11-16; the engine
+      proposes through `torq-mcp`. The desktop side is built: TorqOS Settings' Proposals page applies through
+      the approval dialog, with Review and Decline.
+- [x] ~~**Session trust**~~ (built 2026-11-07, ADR-042 7; in v0.3.x). **Removed 2026-11-16** (ADR-055 phase
+      2): `request system agent trust`. Every proposal of an agent's is asked, one by one. It may return,
+      decided from what the model proxy sees (its own ADR then).
+- [ ] **The machine's agent on the desktop** (ADR-051, accepted 2026-11-10; *as decided then: since ADR-055
+      the agent is the person's coding tool, not TorqOS's own, with no model setting and one account; the steps
+      below are the record of what was built, of which the accounts, the service's socket, the client, the
+      applet, the window, the Agent page, the entry points, Decline and `torq-mcp` stand*): TorqOS's own agent, its model chosen in
+      TorqOS Settings (local, Claude, OpenAI), resident as each person's own agent account (Claude Code, Codex, opencode as its tools), in the default
+      panel, a key, the launcher, Settings, the applets, crash notifications and the terminal; the
+      screen by the person's portal grant, marked and ended by them; `torq-mcp`. Hermes and OpenClaw not bundled.
+      Phase 1 of TorqOS as the harness (ADR-051 9): with its memory, shared folders, the screen and the whole `show` tree.
+      **Step 1 built** (2026-11-10, on `work/agents`, merged to `main` 2026-11-13, `tests/agents-per-person.nix`): one agent account per person,
+      `torq-agent-<person>` (`torq.agent.people`), the broker's map of whom each serves, each agent's packages
+      its own person's only, trust and sessions per agent, `torq agent run` as the caller's own agent.
+      **Step 2 built** (2026-11-10, on `work/agents`, merged to `main` 2026-11-13, `tests/agent-service.nix`): each person's agent resident,
+      `torq-agent@<person>.service` on its own socket (SO_PEERCRED checked), its conversation remembered, one task at a
+      time as `torq-doctor --propose --task`; `torq ask "<question>"` (Ctrl-C stops it); `torq agent run --share`
+      beside it, the service frozen through the walk (KNOWN-GAPS 6zg).
+      **Step 3 built** (2026-11-10, on `work/agents`, merged to `main` 2026-11-13, `tests/desktop-agent.nix`): one client for every UI
+      (`torq::agent::client`, `torq ask` on it); the agent's applet `org.torqos.Agent` in the default panel beside
+      TorqOS's, its window `torq-agent-ui` ("TorqOS Agent", one a person), and TorqOS Settings' Agent page (the model
+      a tree line into the draft; the key's entry left to ADR-052). **Step 4 built** (2026-11-10): Decline beside Review
+      everywhere; the entry points — Super+Shift+A, `ask <question>` in the launcher and the terminal, Ask the agent in
+      Settings and the applets, a crash offered when the person clicks. Next: `torq-mcp` and Claude Code (5), the screen (6).
+- [ ] **The harness's tool catalogue** (ADR-051 9, phase 2; its own ADR first; *superseded by ADR-055: the
+      engine brings its own tools, and TorqOS's are `torq-mcp`'s*): apps and packages, settings
+      explained and proposed, files written in shared folders, the web (tainting), a workbench, reminders and
+      scheduled tasks, notifications; outside MCP servers as pinned, tiered tree settings.
+- [ ] **Subagents and their UIs** (ADR-051 9, phase 3; its own ADR first; *superseded by ADR-055: the
+      engine's own helpers, shown in the workbench, phase 6 of the plan*): each subagent its own process and
+      broker session, its own taint and tools; a window that shows them working, stops them, keeps the record.
 - [ ] **Build me an application**: the agent writes and builds in the person's home, installs via
       rung 3 (ADR-037), tests, undoes.
 - [ ] **Watch the desktop**: screenshot and input through COSMIC's portal (ADR-045 6), granted per
       session and ledgered; remote input checked first. In the person's session; the agent's
       tooling, not the broker's.
 
-### Secrets the agent may use and never read (ADR-052; on `work/secrets`, for 0.4.0, not released)
+### Secrets the agent may use and never read (ADR-052; steps 1 to 3 in 0.4.0-rc1, 4 and 5 after it)
 - [x] **Steps 1 to 3** (built 2026-11-10; `tests/secrets.nix`): the values and their rules (`request system
       secret …`, `show system secrets`, kept encrypted, root's alone, never in the ledger); the daemon
       `torq-secrets` that uses a secret in an HTTPS request for a program that never reads it; SSH.
-- [ ] **Step 4**: approvals and taint (a person asked before the agent uses a secret; until then the
-      agent may use only a secret that asks for no approval, from an untainted session).
-- [ ] **Step 5**: the Secrets page in TorqOS Settings.
+- [x] **Step 4** (built 2026-11-13; ADR-051 and ADR-052, amended that day): approvals and taint. An agent's use
+      that asks waits two minutes for the person whose agent it is, who answers at a terminal (`show system
+      secrets waiting`, `request system secret approve <n>`, `deny <n> [session]`) or in the panel applet's
+      popup; a person lets their agent use a secret without asking for a while (`allow <name> for <minutes>`,
+      their password), and ends it (`allow revoke`, or the Secrets page); `without-asking` in their own rules
+      (as amended 2026-11-16, ADR-052: before that there were three kinds of grant and four words, of which
+      these are the ones that did something). The VM tests' edits of that day ran and passed in the full check of 2026-11-14
+      (`tests/secrets.nix`, `tests/desktop.nix`). The dialog is type-checked only and has not been drawn on any
+      machine (KNOWN-GAPS 6zzs).
+- [x] **Step 5**: the Secrets page in TorqOS Settings (built 2026-11-12, after v0.4.0-rc1; deferred on
+      2026-11-11, reversed by the owner the next day). What the command line does and nothing more: the
+      secrets `show system secrets` lists, one a row to choose; for the one chosen, what it is allowed now and
+      each `request system secret` line as a button (allow, disallow, approve, and delete in two presses);
+      and a value typed twice in masked fields, sent to the broker as torqcli sends it and part of no command
+      or log. Not there: a value shown back, a value from a file (both stay a terminal's, and typed on the
+      window's Command Line page `set` and `show` open one); the asking of step 4 is the panel's, and the page
+      lists and ends what is allowed without asking (2026-11-13). Secrets stay the narrow
+      store for the agent and programs; everyday passwords are for apps such as 1Password. The page has no
+      test of its own (KNOWN-GAPS 6zzp to 6zzr); the `tests/secrets.nix` subtest for its way of keeping a
+      value, and the `tests/desktop.nix` check that a non-dumpable program still gets the approval dialog,
+      ran and passed in the full check of 2026-11-14.
+
+## After 0.5.0 (the owner, 2026-12-18: deferred, the release does not wait for them)
+
+- [ ] **A binary cache for TorqOS's own packages**, so a machine downloads torqcli, the broker, TorqOS Settings and
+      the rest, signed, instead of compiling them on every update (KNOWN-GAPS 6zzzg; amends ADR-039, which
+      deferred it). Where it lives is the owner's to decide.
+- [ ] **A commit evaluates the configuration once**, not in torqcli and again in the broker (KNOWN-GAPS 6zzzg).
 
 ## After 0.3.0: in the next cycle
 

@@ -105,7 +105,7 @@ fn values(at: &At, kind: Option<crate::grammar::Value>) -> Vec<Choice> {
 /// What may follow `words` at `at`: the grammar's words and values, configuration paths from the
 /// tree, and after a `|`, the pipes.
 fn next(k: &Know, at: &At, words: &[String], _partial: &str) -> Vec<Choice> {
-    if words.iter().any(|w| w == "|") {
+    if crate::session::pipe_at(words).is_some() {
         let mut out = Vec::new();
         for (w, h, kind) in crate::grammar::pipe_next(at.mode, words) {
             out.push(Choice::new(&w, &h));
@@ -466,14 +466,63 @@ mod tests {
         c.iter().map(|c| c.word.as_str()).collect()
     }
 
+    /// The commands that answer a waiting use, and that let an agent use a secret for a while: each word is offered
+    /// where it may be typed, Enter where the line is whole, and Tab finishes a word that is the only one. Their
+    /// help says why a person is asked once, and what each choice does.
+    #[test]
+    fn answers_and_allowances_are_offered() {
+        let s = schema();
+        let op = |line: &str, partial: &str| choices(&s, Mode::Operational, &w(line), partial);
+        let offered = |line: &str| op(line, "").into_iter().map(|c| c.word).collect::<Vec<_>>();
+        let help = |line: &str, word: &str| op(line, "").into_iter().find(|c| c.word == word).map(|c| c.help).unwrap_or_default();
+        assert_eq!(offered("show system secrets"), ["<[Enter]>", "allowed", "waiting", "|"]);
+        assert_eq!(offered("show system secrets waiting"), ["<[Enter]>", "|"]);
+        assert_eq!(offered("show system secrets allowed"), ["<[Enter]>", "|"]);
+        assert_eq!(offered("request system secret"), ["allow", "approve", "delete", "deny", "disallow", "set", "show"]);
+        // An answer: the use's number, asked for as a use's.
+        assert_eq!(offered("request system secret deny"), ["<use>"]);
+        assert_eq!(help("request system secret deny", "<use>"), "The waiting use's number, from show system secrets waiting");
+        assert_eq!(offered("request system secret deny 7"), ["<[Enter]>", "session"]);
+        assert_eq!(offered("request system secret deny 7 session"), ["<[Enter]>"]);
+        // A number after approve is a whole command (the yes), and may still be a secret so named; a name is not.
+        assert_eq!(offered("request system secret approve 7"), ["<[Enter]>", "each-use", "without-asking"]);
+        assert_eq!(offered("request system secret approve gh"), ["each-use", "without-asking"]);
+        // An allowance: one secret's, for minutes, and its end. Nothing else is offered: no "all", no "session", no
+        // word for holding under untrusted text.
+        assert_eq!(offered("request system secret allow"), ["revoke", "<secret>"]);
+        assert_eq!(offered("request system secret allow gh"), ["agent", "for", "https", "ssh", "model"]);
+        assert_eq!(offered("request system secret allow gh for"), ["<minutes>"]);
+        assert_eq!(help("request system secret allow gh for", "<minutes>"), "How many minutes: 1 to 480");
+        assert_eq!(offered("request system secret allow gh for 60"), ["<[Enter]>", "user"]);
+        assert_eq!(offered("request system secret allow all"), ["agent", "for", "https", "ssh", "model"], "a secret named all, as any other");
+        assert_eq!(offered("request system secret allow revoke"), ["<[Enter]>", "agent", "all", "https", "ssh", "model", "<secret>"]);
+        assert_eq!(offered("request system secret allow anthropic model"), ["anthropic", "openai", "openrouter", "custom"]);
+        assert_eq!(offered("request system secret allow anthropic model anthropic"), ["<[Enter]>", "user"]);
+        assert_eq!(offered("request system secret disallow anthropic"), ["agent", "https", "ssh", "model"]);
+        assert_eq!(offered("request system secret allow revoke gh"), ["<[Enter]>", "user"]);
+        assert_eq!(offered("request system secret allow revoke all"), ["<[Enter]>"]);
+        // Tab.
+        assert_eq!(tab(&op("show system secrets", "w")), [("waiting".to_string(), "waiting ".to_string())]);
+        assert_eq!(tab(&op("request system secret allow", "r")), [("revoke".to_string(), "revoke ".to_string())]);
+        assert_eq!(tab(&op("request system secret approve gh", "w")), [("without-asking".to_string(), "without-asking ".to_string())]);
+        assert_eq!(tab(&op("request system secret", "de")).len(), 2, "delete and deny");
+        // No word of help here asks a person to reason about what the agent's program is: why they are asked is
+        // said once, where the choice is made, and the choices say what they do.
+        assert!(help("request system secret", "approve").contains("Your agent reads text from elsewhere"));
+        for (line, word) in [("request system secret", "approve"), ("request system secret", "allow"), ("request system secret approve gh", "each-use"), ("request system secret approve gh", "without-asking"), ("request system secret allow gh", "for")] {
+            let h = help(line, word);
+            assert!(!h.contains("taint") && !h.contains("untrusted text") && !h.contains("session"), "{word}: {h}");
+        }
+    }
+
     #[test]
     fn commands_of_each_mode() {
         let s = schema();
         assert_eq!(words_of(&choices(&s, Mode::Operational, &[], "")), ["clear", "configure", "exit", "file", "help", "quit", "request", "show"]);
         assert_eq!(words_of(&choices(&s, Mode::Operational, &w("show"), "")), ["configuration", "interfaces", "packages", "services", "system", "users", "version"]);
-        assert_eq!(words_of(&choices(&s, Mode::Operational, &w("show system"), "")), ["alarms", "backups", "commit", "desktop", "ledger", "proposals", "remote", "rollback", "secrets", "snapshots", "storage", "uptime"]);
+        assert_eq!(words_of(&choices(&s, Mode::Operational, &w("show system"), "")), ["agent", "alarms", "backups", "commit", "desktop", "ledger", "proposals", "remote", "rollback", "secrets", "snapshots", "storage", "uptime"]);
         assert_eq!(words_of(&choices(&s, Mode::Operational, &w("show system rollback 2"), "")), ["<[Enter]>", "compare", "|"]);
-        assert_eq!(words_of(&choices(&s, Mode::Operational, &w("request system"), "")), ["agent", "apply", "backup", "desktop", "ledger", "password", "pull", "remote", "repair", "restore", "revert", "secret", "snapshot", "software", "update"]);
+        assert_eq!(words_of(&choices(&s, Mode::Operational, &w("request system"), "")), ["agent", "apply", "backup", "decline", "desktop", "ledger", "password", "pull", "remote", "repair", "restore", "revert", "secret", "snapshot", "software", "update"]);
         assert_eq!(words_of(&choices(&s, Mode::Configuration, &[], "s")), ["save", "set", "show"]);
         assert_eq!(words_of(&choices(&s, Mode::Configuration, &w("run"), "")), ["clear", "file", "help", "request", "show"], "not configure or exit: already here");
         assert_eq!(words_of(&choices(&s, Mode::Configuration, &w("commit"), "c")), ["check", "comment", "confirmed"]);
@@ -510,7 +559,7 @@ mod tests {
         let s = schema();
         assert!(words_of(&choices(&s, Mode::Configuration, &w("show"), "")).contains(&"|"));
         assert_eq!(words_of(&choices(&s, Mode::Configuration, &w("show |"), "")), ["compare", "display", "cut", "grep", "head", "sort", "tail", "tr", "uniq", "wc", "no-more"]);
-        assert_eq!(words_of(&choices(&s, Mode::Configuration, &w("show system | display"), "")), ["detail", "set"]);
+        assert_eq!(words_of(&choices(&s, Mode::Configuration, &w("show system | display"), "")), ["detail", "set", "defaults"]);
         assert_eq!(words_of(&choices(&s, Mode::Configuration, &w("show | compare |"), "")), ["display", "cut", "grep", "head", "sort", "tail", "tr", "uniq", "wc", "no-more"]);
         assert_eq!(words_of(&choices(&s, Mode::Configuration, &w("show | compare | display"), "")), ["diff"]);
         let filters = ["cut", "grep", "head", "sort", "tail", "tr", "uniq", "wc", "no-more"];
@@ -518,7 +567,7 @@ mod tests {
         assert_eq!(words_of(&choices(&s, Mode::Configuration, &w("show | compare | display diff |"), "")), filters);
         assert_eq!(words_of(&choices(&s, Mode::Operational, &w("show configuration | display set |"), "")), filters);
         assert_eq!(words_of(&choices(&s, Mode::Operational, &w("show system commit | display"), "")), ["detail"]);
-        assert_eq!(words_of(&choices(&s, Mode::Operational, &w("show system rollback 2 | display"), "")), ["detail", "set"]);
+        assert_eq!(words_of(&choices(&s, Mode::Operational, &w("show system rollback 2 | display"), "")), ["detail", "set", "defaults"]);
         assert_eq!(words_of(&choices(&s, Mode::Operational, &w("show system rollback 2 compare 0 | display"), "")), ["diff"]);
         assert_eq!(words_of(&choices(&s, Mode::Operational, &w("show configuration |"), "")), ["display", "cut", "grep", "head", "sort", "tail", "tr", "uniq", "wc", "no-more"]);
     }
@@ -545,7 +594,7 @@ mod tests {
     #[test]
     fn requests_for_the_software() {
         let s = schema();
-        assert_eq!(words_of(&choices(&s, Mode::Operational, &w("request system"), "")), ["agent", "apply", "backup", "desktop", "ledger", "password", "pull", "remote", "repair", "restore", "revert", "secret", "snapshot", "software", "update"]);
+        assert_eq!(words_of(&choices(&s, Mode::Operational, &w("request system"), "")), ["agent", "apply", "backup", "decline", "desktop", "ledger", "password", "pull", "remote", "repair", "restore", "revert", "secret", "snapshot", "software", "update"]);
         assert_eq!(words_of(&choices(&s, Mode::Operational, &w("request system update"), "")), ["<[Enter]>", "all", "|"]);
         assert_eq!(words_of(&choices(&s, Mode::Operational, &w("request system update |"), "")), ["display"], "its steps shown, nothing to filter");
         assert_eq!(words_of(&choices(&s, Mode::Operational, &w("request system update | display"), "")), ["detail"]);
@@ -651,7 +700,7 @@ mod tests {
         assert!(e.contains("'foo' is not a word here (after `show system`)") && e.contains("alarms, backups, commit, desktop, ledger, proposals, remote, rollback"), "{e}");
         assert!(x(o, "show configuraton").unwrap_err().contains("did you mean configuration?"));
         // A line that is not whole says what may follow, what value it needs, or that nothing may.
-        assert_eq!(x(o, "show system").unwrap_err(), "not a whole command: one of these may follow: alarms, backups, commit, desktop, ledger, proposals, remote, rollback, secrets, snapshots, storage, uptime");
+        assert_eq!(x(o, "show system").unwrap_err(), "not a whole command: one of these may follow: agent, alarms, backups, commit, desktop, ledger, proposals, remote, rollback, secrets, snapshots, storage, uptime");
         // A restore from a backup: the snapshot may be left out, and then the one word is the path.
         assert!(x(o, "request system restore nas 4bd1d0c5").unwrap_err().contains("after the snapshot"));
         assert!(x(o, "request system restore nas /home/a /home/b").unwrap_err().contains("the snapshot comes before it"));
@@ -674,11 +723,12 @@ mod tests {
     fn question_mark_and_enter_agree_everywhere() {
         let s = schema();
         let sample = |p: &str| match p {
-            "<number>" | "<count>" | "<change>" | "<minutes>" | "<n>" => "1".to_string(),
+            "<number>" | "<count>" | "<change>" | "<use>" | "<minutes>" | "<n>" => "1".to_string(),
             "<user>" => "dev".into(),
             "<time>" => "10:00".into(),
             "<file>" => "services/x.nix".into(),
             "<host>" => "api.github.com".into(),
+            "<day>" => "2026-11-17".into(),
             _ => "x".into(),
         };
         let mut checked = 0;

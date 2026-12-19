@@ -12,7 +12,13 @@ use cosmic::iced::futures::SinkExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use torq::app::{self, Action, App, At, Choice, Console, DeviceCode, GitHubToken, Glance, How, Machine, Mode, Needs, Proposal, Tool, Typed, View, VIEWS};
+use torq::agent::client::{Client, Status};
+use torq::agent::handoff::{self, About, Handoff};
+use torq::agent::setup::Setup;
 use torq::history::Row;
+
+mod activity;
+mod secrets;
 
 /// How many changes History shows.
 const HISTORY: usize = 200;
@@ -35,6 +41,9 @@ enum Page {
     Proposals,
     Apps,
     Desktop,
+    Secrets,
+    Agent,
+    Activity,
     System,
     Commands,
 }
@@ -102,7 +111,7 @@ pub struct Settings {
     console: Console,
     glance: Loaded<Glance>,
     machine: Loaded<Machine>,
-    history: Loaded<Vec<Row>>,
+    history: Loaded<(Vec<Row>, usize)>,
     proposals: Loaded<Vec<Proposal>>,
     /// Each command's output, by the command.
     outputs: HashMap<String, Loaded<String>>,
@@ -132,6 +141,8 @@ pub struct Settings {
     confirmed: bool,
     minutes: String,
     at: String,
+    /// The draft's changes asked to be discarded, before they are.
+    discarding: bool,
     /// The earlier configuration being compared with the one in effect.
     comparing: Option<u32>,
     // Detail pages:
@@ -141,6 +152,8 @@ pub struct Settings {
     app_search: String,
     app_results: Option<Loaded<Vec<App>>>,
     desktop: Option<Loaded<app::DesktopStatus>>,
+    secrets: secrets::State,
+    activity: activity::State,
     /// What is being installed, removed or remembered.
     app_work: Option<String>,
     /// Remembering what is installed: one at a time.
@@ -170,6 +183,12 @@ pub struct Settings {
     restart_after: bool,
     /// What running commands are asking, one at a time.
     questions: VecDeque<(String, Reply)>,
+    // Agent:
+    agent: Loaded<AgentLook>,
+    /// Forget, asked first.
+    forgetting: bool,
+    /// The last command that failed, and what it said: for Ask the agent beside it.
+    failure: Option<(String, String)>,
 }
 
 /// The way back to a command waiting for a person's yes or no.
@@ -203,9 +222,12 @@ fn asker(ui: Sender<Message>) -> impl Fn(String) -> bool + Send {
 #[derive(Debug, Clone)]
 pub enum Message {
     Refresh,
+    Tick,
+    /// Run a command again after it failed.
+    Retry(String),
     Glance(Result<Glance, String>),
     Machine(Result<Machine, String>),
-    History(Result<Vec<Row>, String>),
+    History(Result<(Vec<Row>, usize), String>),
     Proposals(Result<Vec<Proposal>, String>),
     Output(String, Result<String, String>),
     /// Do this command, here or in a terminal.
@@ -247,6 +269,8 @@ pub enum Message {
     Minutes(String),
     AtTime(String),
     Commit,
+    Discard,
+    DiscardAnswer(bool),
     Compare(u32),
     // Detail pages:
     OpenChange(u64),
@@ -268,6 +292,10 @@ pub enum Message {
     DesktopSaved(Result<app::Synced, String>),
     DesktopSaving(app::Saving),
     DesktopSavingDone(Result<String, String>),
+    Secrets(secrets::Msg),
+    Activity(activity::Msg),
+    /// To the Agent Activity page, from the Agent page.
+    OpenActivity,
     ToolSearch(String),
     FindTool,
     ToolsFound(Result<String, String>),
@@ -298,6 +326,24 @@ pub enum Message {
     Offer(String),
     RunLine,
     Typed(String, Typed),
+    // Agent:
+    AgentLoaded(Result<AgentLook, String>),
+    OpenAgent,
+    /// The person's instructions for their agent, opened in the desktop's text editor.
+    EditInstructions,
+    /// Open the agent's window about something (ADR-051 4): a question, that thing attached.
+    AskAgent(Handoff),
+    /// The same about the failure beside it, or the draft's changes: built when pressed, not at every frame (a
+    /// draft's diff was cleaned at every redraw).
+    AskAgentFailure,
+    /// A setting (its place, its value in the draft) or an alarm line: built when pressed too.
+    AskAgentSetting(String, String),
+    AskAgentAlarm(String),
+    AskAgentDraft,
+    /// What became of opening the agent's window (an error, said on the page).
+    AskedAgent(Result<(), String>),
+    Forget,
+    ForgetAnswer(bool),
 }
 
 impl cosmic::Application for Settings {
@@ -323,7 +369,10 @@ impl cosmic::Application for Settings {
             "commands" => Page::Commands,
             "apps" => Page::Apps,
             "desktop" => Page::Desktop,
+            "secrets" => Page::Secrets,
             "backup" => Page::System,
+            "agent" => Page::Agent,
+            "activity" => Page::Activity,
             s if VIEWS.iter().any(|v| v.id == s) => Page::System,
             _ => Page::Overview,
         };
@@ -333,10 +382,13 @@ impl cosmic::Application for Settings {
             ("Configuration", Page::Configuration, "preferences-system-symbolic"),
             ("Apps", Page::Apps, "system-software-install-symbolic"),
             ("Desktop", Page::Desktop, "preferences-desktop-wallpaper-symbolic"),
-            ("History", Page::History, "document-open-recent-symbolic"),
+            ("Secrets", Page::Secrets, "dialog-password-symbolic"),
+            ("Ledger", Page::History, "document-open-recent-symbolic"),
             ("Proposals", Page::Proposals, "mail-message-new-symbolic"),
+            ("Agent", Page::Agent, "system-users-symbolic"),
+            ("Agent Activity", Page::Activity, "view-list-symbolic"),
             ("System", Page::System, "computer-symbolic"),
-            ("Command Line", Page::Commands, "utilities-terminal-symbolic"),
+            ("Console", Page::Commands, "utilities-terminal-symbolic"),
         ] {
             let item = nav.insert().text(name).data(page).icon(icon::from_name(glyph));
             if page == want_page {
@@ -344,7 +396,7 @@ impl cosmic::Application for Settings {
             }
         }
         let mut cfg_tabs = SingleSelectModel::default();
-        for (name, tab) in [("Settings", Tab::Settings), ("Your Changes", Tab::Changes), ("Earlier Versions", Tab::Earlier)] {
+        for (name, tab) in [("Tree", Tab::Settings), ("Candidate", Tab::Changes), ("Generations", Tab::Earlier)] {
             let item = cfg_tabs.insert().text(name).data(tab);
             if (tab == Tab::Changes) == (start == "changes") && (tab == Tab::Settings || start == "changes") {
                 item.activate();
@@ -357,13 +409,13 @@ impl cosmic::Application for Settings {
                 item.activate();
             }
         }
-        let backup = sys_tabs.insert().text("Backup").data(BackupTab).id();
+        let backup = sys_tabs.insert().text("Remote").data(BackupTab).id();
         if start == "backup" {
             sys_tabs.activate(backup);
         }
         let mut diff_tabs = SingleSelectModel::default();
-        diff_tabs.insert().text("What changed").data(DiffTab::Plain).activate();
-        diff_tabs.insert().text("Exact files").data(DiffTab::Files);
+        diff_tabs.insert().text("Settings").data(DiffTab::Plain).activate();
+        diff_tabs.insert().text("Files").data(DiffTab::Files);
         let mut app_tabs = SingleSelectModel::default();
         app_tabs.insert().text("Apps").data(AppTab::Apps).activate();
         app_tabs.insert().text("Command-line tools").data(AppTab::Tools);
@@ -395,12 +447,15 @@ impl cosmic::Application for Settings {
             confirmed: false,
             minutes: "10".into(),
             at: String::new(),
+            discarding: false,
             comparing: None,
             change: None,
             apps: Loaded::Waiting,
             app_search: String::new(),
             app_results: None,
             desktop: None,
+            secrets: Default::default(),
+            activity: Default::default(),
             app_work: None,
             syncing: false,
             tool_search: String::new(),
@@ -421,6 +476,9 @@ impl cosmic::Application for Settings {
             log: vec![],
             restart_after: false,
             questions: VecDeque::new(),
+            agent: Loaded::Waiting,
+            forgetting: false,
+            failure: None,
         };
         let title = match app.core.main_window_id() {
             Some(id) => app.set_window_title("TorqOS Settings".into(), id),
@@ -437,7 +495,6 @@ impl cosmic::Application for Settings {
     /// A page chosen in the navigation: libcosmic leaves switching to it to the application.
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<cosmic::Action<Message>> {
         self.nav.activate(id);
-        self.note = None;
         self.change = None;
         self.proposal = None;
         self.close_drawer();
@@ -445,13 +502,65 @@ impl cosmic::Application for Settings {
     }
 
     fn header_end(&self) -> Vec<Element<'_, Message>> {
-        vec![widget::button::icon(icon::from_name("view-refresh-symbolic")).tooltip("Ask the broker again").on_press(Message::Refresh).into()]
+        let mut end = Vec::with_capacity(3);
+        // A commit confirmed is the one thing that runs out on its own: its countdown stands on every page.
+        if let Loaded::Got(g) = &self.glance {
+            if let Some(c) = &g.confirm {
+                let left = c.at.map(|at| at - app::now()).unwrap_or(0);
+                let text = if left > 0 {
+                    format!("Commit #{} rolls back in {:02}:{:02}", c.seq, left / 60, left % 60)
+                } else {
+                    format!("Commit #{} rolls back now", c.seq)
+                };
+                end.push(widget::text::caption(text).into());
+                end.push(widget::button::suggested("Confirm").on_press(Message::Confirm).into());
+            }
+        }
+        end.push(widget::button::icon(icon::from_name("view-refresh-symbolic")).tooltip("Refresh from the broker").on_press(Message::Refresh).into());
+        end
+    }
+
+    fn subscription(&self) -> cosmic::iced::Subscription<Message> {
+        if matches!(&self.glance, Loaded::Got(g) if g.confirm.is_some()) {
+            cosmic::iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick)
+        } else {
+            cosmic::iced::Subscription::none()
+        }
     }
 
     /// What a running command asks a person (commit's review, an undo, a delete): the yes or no a terminal
     /// would ask. An approval the system needs comes after it, in COSMIC's own dialog.
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        let (question, _) = self.questions.front()?;
+        let Some((question, _)) = self.questions.front() else {
+            // The conversation deleted: asked first.
+            if self.forgetting {
+                return Some(
+                    widget::dialog()
+                        .title("Forget the conversation?")
+                        .body(torq::agent::FORGET_ASKS)
+                        .primary_action(widget::button::destructive("Forget").on_press(Message::ForgetAnswer(true)))
+                        .secondary_action(widget::button::standard("Cancel").on_press(Message::ForgetAnswer(false)))
+                        .into(),
+                );
+            }
+            // Rollback 0: the number of changes it loses is named.
+            if self.discarding {
+                let body = match self.discarded_changes() {
+                    0 => "Every change in your candidate is lost. The active configuration stays.".to_string(),
+                    1 => "1 change is lost. The active configuration stays.".to_string(),
+                    n => format!("{n} changes are lost. The active configuration stays."),
+                };
+                return Some(
+                    widget::dialog()
+                        .title("Discard your changes?")
+                        .body(body)
+                        .primary_action(widget::button::destructive("Discard").on_press(Message::DiscardAnswer(true)))
+                        .secondary_action(widget::button::standard("Cancel").on_press(Message::DiscardAnswer(false)))
+                        .into(),
+                );
+            }
+            return None;
+        };
         let body = widget::container(widget::scrollable(widget::text::monotext(question.trim_end().to_string()).width(Length::Fill))).max_height(360.0);
         Some(
             widget::dialog()
@@ -469,24 +578,88 @@ impl cosmic::Application for Settings {
             return None;
         }
         let path = self.selected.as_ref()?;
-        let title = path.last().map_or("Add a setting".to_string(), |w| app::label(w));
+        let title = path.last().map_or("Add setting".to_string(), |w| app::label(w));
         Some(context_drawer::context_drawer(self.inspector(path), Message::CloseDrawer).title(title))
     }
 
     fn update(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
+        // The failure kept for Ask the agent belongs to the note a command's result set: any other message that
+        // changes the note lets it go, so the button never stands beside a note it did not come with.
+        let (was, from_a_command) = (self.note.clone(), matches!(message, Message::Did(..)));
+        let task = self.updated(message);
+        if !from_a_command && self.note != was {
+            self.failure = None;
+        }
+        task
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let body = match self.page() {
+            Page::Overview => self.overview(),
+            Page::Configuration => self.configuration(),
+            Page::Apps => self.apps_page(),
+            Page::Desktop => self.desktop_page(),
+            Page::Secrets => self.secrets_page(),
+            Page::History => match self.change {
+                Some(seq) => self.change_page(seq),
+                None => self.history(),
+            },
+            Page::Proposals => match self.proposal {
+                Some(seq) => self.proposal_page(seq),
+                None => self.proposals(),
+            },
+            Page::System => self.system(),
+            Page::Commands => self.commands(),
+            Page::Agent => self.agent_page(),
+            Page::Activity => self.activity_page(),
+        };
+        let mut content = widget::column::with_capacity(4).spacing(spacing.space_m).max_width(960);
+        content = content.push(widget::text::title2(self.page_title()));
+        if let Some(what) = &self.busy {
+            content = content.push(widget::text::body(format!("Running: {what}…")));
+        }
+        if let Some((text, failed)) = &self.note {
+            content = content.push(note(text, *failed));
+            // Something failed: the agent can look at it with the person (what failed and what it said, attached).
+            // Only beside the note it came with (`update` lets it go when any other changes the note).
+            if app::ask_about_failure_offered(self.note.as_ref(), self.failure.is_some()) {
+                content = content.push(widget::button::text("Ask the agent about this").on_press(Message::AskAgentFailure));
+            }
+        }
+        content = content.push(body);
+        widget::scrollable(widget::container(content).width(Length::Fill).center_x(Length::Fill).padding(spacing.space_m)).into()
+    }
+}
+
+/// A configuration's `| display set` lines, by setting.
+fn values(shown: &str) -> Values {
+    let mut out = Values::new();
+    for (path, value) in app::settings_of(shown) {
+        out.entry(path).or_default().push(value);
+    }
+    out
+}
+
+/// The words that may follow a place, without what is not a word.
+fn words_of(c: &[Choice]) -> impl Iterator<Item = &Choice> {
+    c.iter().filter(|c| !c.is_placeholder() && c.word != "|")
+}
+
+
+
+impl Settings {
+    /// What a message does (`update` keeps the Ask the agent failure with its own note).
+    fn updated(&mut self, message: Message) -> Task<cosmic::Action<Message>> {
         match message {
             Message::Refresh => return self.load(),
+            Message::Tick => {}
+            Message::Retry(command) => return self.read(At::Read, command),
             Message::Glance(r) => self.glance = r.into(),
             Message::Machine(r) => self.machine = r.into(),
             Message::History(r) => self.history = r.into(),
             Message::Proposals(r) => self.proposals = r.into(),
             Message::Output(c, r) => {
-                // Nothing left to commit: what was typed for the last commit must not name the next.
-                if c == COMPARE && matches!(&r, Ok(t) if t.starts_with("No changes")) {
-                    self.comment.clear();
-                    self.at.clear();
-                    self.confirmed = false;
-                }
                 if let Ok(text) = &r {
                     if c == DRAFT {
                         self.draft = values(text);
@@ -502,23 +675,33 @@ impl cosmic::Application for Settings {
             }
             Message::Act(at, line) => return self.act(at, line),
             Message::Did(what, r) => {
+                // What failed, kept for its Ask the agent.
+                self.failure = r.as_ref().err().map(|e| (what.clone(), e.clone()));
                 self.busy = None;
+                let committed = r.is_ok() && is_commit(&what);
                 self.note = Some(match r {
                     Ok(out) => (if out.trim().is_empty() { format!("Done: {what}") } else { out.trim().to_string() }, false),
                     Err(e) => (e, true),
                 });
+                if committed {
+                    self.commit_form_done();
+                }
                 return self.load();
             }
             Message::Closed(what, r) => {
                 self.busy = None;
                 let restart = std::mem::take(&mut self.restart_after);
+                let committed = matches!(r, Ok(true)) && is_commit(&what);
                 self.note = Some(match r {
                     Ok(true) => (format!("Done: {what}"), false),
-                    Ok(false) => (format!("`{what}` did not finish: the terminal said why."), true),
+                    Ok(false) => (format!("{what} did not finish. The terminal says why."), true),
                     Err(e) => (e, true),
                 });
+                if committed {
+                    self.commit_form_done();
+                }
                 if restart && self.note.as_ref().is_some_and(|(_, failed)| !failed) {
-                    app::ask_restart();
+                    self.said_if_not(app::ask_restart());
                 }
                 return self.load();
             }
@@ -530,14 +713,14 @@ impl cosmic::Application for Settings {
             }
             Message::ConfirmDone(r) => {
                 self.busy = None;
-                let restart = std::mem::take(&mut self.restart_after);
-                if restart && r.is_ok() {
-                    app::ask_restart();
-                }
+                let restart = std::mem::take(&mut self.restart_after) && r.is_ok();
                 self.note = Some(match r {
                     Ok(out) => (out.trim().to_string(), false),
                     Err(e) => (e, true),
                 });
+                if restart {
+                    self.said_if_not(app::ask_restart());
+                }
                 return self.load();
             }
             Message::Asked(question, reply) => self.questions.push_back((question, reply)),
@@ -546,8 +729,8 @@ impl cosmic::Application for Settings {
                     reply.send(yes);
                 }
             }
-            Message::Restart => app::ask_restart(),
-            Message::LogOut => app::ask_log_out(),
+            Message::Restart => self.said_if_not(app::ask_restart()),
+            Message::LogOut => self.said_if_not(app::ask_log_out()),
             Message::Review => {
                 self.go(Page::Configuration);
                 let id = self.cfg_tabs.iter().find(|&i| self.cfg_tabs.data::<Tab>(i) == Some(&Tab::Changes));
@@ -623,7 +806,7 @@ impl cosmic::Application for Settings {
                     return Task::none();
                 }
                 if next.is_empty() {
-                    self.note = Some((format!("Could not read what may follow `{word}`."), true));
+                    self.note = Some((format!("No completion for {word}."), true));
                     return Task::none();
                 }
                 // `<[Enter]>` alone: the line is whole. With other words (`enable`: true, false) there is a choice to show.
@@ -633,14 +816,14 @@ impl cosmic::Application for Settings {
                 }
                 let mut below = path;
                 below.push(word);
-                return self.update(Message::Select(below));
+                return cosmic::Application::update(self, Message::Select(below));
             }
             Message::Filter(s) => self.filter = s,
             Message::Area(a) => {
                 self.area = a;
                 self.filter.clear();
             }
-            Message::AddSetting => return self.update(Message::Select(vec![])),
+            Message::AddSetting => return cosmic::Application::update(self, Message::Select(vec![])),
             Message::PickFilter(s) => self.pick_filter = s,
             Message::SetAt(path, on) => {
                 let line = self.line_at("set", &path, Some(if on { "true" } else { "false" }));
@@ -685,6 +868,13 @@ impl cosmic::Application for Settings {
                 }
                 return self.act(At::Draft, line);
             }
+            Message::Discard => self.discarding = true,
+            Message::DiscardAnswer(yes) => {
+                self.discarding = false;
+                if yes {
+                    return self.act(At::Draft, "rollback 0".into());
+                }
+            }
             Message::Compare(n) => {
                 self.comparing = Some(n);
                 return self.read(At::Read, format!("show system rollback {n} compare 0"));
@@ -727,7 +917,7 @@ impl cosmic::Application for Settings {
             Message::Synced(r) => {
                 self.syncing = false;
                 if let Err(e) = r {
-                    self.note = Some((format!("Your apps are installed, but could not be saved to your configuration yet: {e}"), true));
+                    self.note = Some((format!("Apps installed, but not saved to the configuration: {e}"), true));
                 }
             }
             Message::AppSearch(s) => {
@@ -760,7 +950,7 @@ impl cosmic::Application for Settings {
                     Message::AppDone(shown, blocking(move || app::remove_app(&id)).await)
                 });
             }
-            Message::OpenApp(id) => app::open_app(&id),
+            Message::OpenApp(id) => self.said_if_not(app::open_app(&id)),
             Message::AppDone(id, r) => {
                 self.app_work = None;
                 if let Err(e) = r {
@@ -789,7 +979,7 @@ impl cosmic::Application for Settings {
             }
             Message::ToolsFound(r) => self.tool_results = Some(r.map(|t| app::tools_of(&t)).into()),
             Message::AddTool(name) => {
-                self.app_work = Some(format!("Adding {name}: this builds your system, and can take a few minutes…"));
+                self.app_work = Some(format!("{name}: adding builds the system. This takes minutes."));
                 self.note = None;
                 return cosmic::task::future(async move {
                     let shown = name.clone();
@@ -828,7 +1018,7 @@ impl cosmic::Application for Settings {
                 return match r {
                     Ok(_) => {
                         self.remote_url.clear();
-                        self.update(Message::Review)
+                        cosmic::Application::update(self, Message::Review)
                     }
                     Err(e) => {
                         self.note = Some((e, true));
@@ -842,7 +1032,7 @@ impl cosmic::Application for Settings {
                 self.machine_key = Some(r);
             }
             Message::CopyKey(key) => return cosmic::iced::clipboard::write(key),
-            Message::OpenUrl(url) => app::open_url(&url),
+            Message::OpenUrl(url) => self.said_if_not(app::open_url(&url)),
 
             Message::GhStart => {
                 self.gh_attempt += 1;
@@ -885,7 +1075,7 @@ impl cosmic::Application for Settings {
                     Ok(url) => {
                         self.gh_repo = app::github_repo(&url);
                         self.remote_url = url;
-                        return self.update(Message::Connect);
+                        return cosmic::Application::update(self, Message::Connect);
                     }
                     Err(e) => self.note = Some((e, true)),
                 }
@@ -905,16 +1095,22 @@ impl cosmic::Application for Settings {
                         // Done with the sign-in: only the machine's own key, for this one repository, stays.
                         self.github = None;
                         self.gh_repo = None;
-                        self.note = Some(("Connected. The first copy goes up within 15 minutes, and after every change from now on. TorqOS has let go of your sign-in; GitHub lists it under Settings, Applications, where you can revoke it.".into(), false));
+                        self.note = Some(("Connected. The first push is within 15 minutes, then after every commit. TorqOS no longer holds your sign-in; revoke it under GitHub Settings, Applications.".into(), false));
                     }
                     Err(e) => self.note = Some((e, true)),
                 }
                 return self.load();
             }
 
+            Message::Secrets(m) => return self.secrets_update(m),
+            Message::Activity(m) => return self.activity_update(m),
+            Message::OpenActivity => {
+                self.go(Page::Activity);
+                return self.load();
+            }
             Message::DesktopLoaded(r) => self.desktop = Some(r.into()),
             Message::DesktopSave => {
-                self.busy = Some("Saving your desktop".into());
+                self.busy = Some("Capturing your desktop".into());
                 self.note = None;
                 return cosmic::task::future(async { Message::DesktopSaved(blocking(|| app::sync_desktop(true)).await) });
             }
@@ -923,8 +1119,8 @@ impl cosmic::Application for Settings {
                 self.note = Some(match r {
                     Ok(s) => {
                         let mut said = match s.saved {
-                            Some(seq) => format!("Saved your desktop (change #{seq})."),
-                            None => "Your desktop was saved already: nothing had changed.".to_string(),
+                            Some(seq) => format!("Desktop captured (commit #{seq})."),
+                            None => "Desktop already captured: nothing changed.".to_string(),
                         };
                         if s.applied > 0 {
                             said.push_str(&format!(" {} settings from your configuration were put on this desktop.", s.applied));
@@ -936,7 +1132,7 @@ impl cosmic::Application for Settings {
                 return self.load();
             }
             Message::DesktopSaving(how) => {
-                self.busy = Some("Changing when your desktop is saved".into());
+                self.busy = Some("Changing when the desktop is captured".into());
                 self.note = None;
                 return cosmic::task::future(async move { Message::DesktopSavingDone(blocking(move || app::desktop_saving(how)).await) });
             }
@@ -986,6 +1182,39 @@ impl cosmic::Application for Settings {
                 }))
                 .map(cosmic::Action::App);
             }
+            Message::AgentLoaded(r) => self.agent = r.into(),
+            Message::OpenAgent => self.said_if_not(app::open_agent()),
+            Message::EditInstructions => self.said_if_not(app::edit_instructions()),
+            // Off the window's thread (step 5's second review): systemd-run is waited for, bounded.
+            Message::AskAgent(h) => return cosmic::task::future(async move { Message::AskedAgent(blocking(move || handoff::open_window(&h, None)).await) }),
+            Message::AskAgentFailure => {
+                if let Some((command, said)) = &self.failure {
+                    return cosmic::Application::update(self, Message::AskAgent(About::Failure { command, said }.handoff()));
+                }
+            }
+            Message::AskAgentSetting(place, value) => {
+                let h = About::Setting { place: &place, help: &self.help, value: &value }.handoff();
+                return cosmic::Application::update(self, Message::AskAgent(h));
+            }
+            Message::AskAgentAlarm(alarm) => return cosmic::Application::update(self, Message::AskAgent(About::Alarm(&alarm).handoff())),
+            Message::AskAgentDraft => {
+                if let Some(Loaded::Got(diff)) = self.outputs.get(COMPARE) {
+                    return cosmic::Application::update(self, Message::AskAgent(About::Draft(diff).handoff()));
+                }
+            }
+            Message::AskedAgent(r) => {
+                if let Err(e) = r {
+                    self.note = Some((e, true));
+                }
+            }
+            Message::Forget => self.forgetting = true,
+            Message::ForgetAnswer(yes) => {
+                self.forgetting = false;
+                // A torqcli line, as the page's other actions are: `request system agent forget`.
+                if yes {
+                    return self.act(At::Read, app::AGENT_FORGET.to_string());
+                }
+            }
             Message::Typed(line, t) => {
                 self.busy = None;
                 self.typed_cf = t.configuration;
@@ -999,55 +1228,32 @@ impl cosmic::Application for Settings {
         Task::none()
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        let spacing = cosmic::theme::spacing();
-        let body = match self.page() {
-            Page::Overview => self.overview(),
-            Page::Configuration => self.configuration(),
-            Page::Apps => self.apps_page(),
-            Page::Desktop => self.desktop_page(),
-            Page::History => match self.change {
-                Some(seq) => self.change_page(seq),
-                None => self.history(),
-            },
-            Page::Proposals => match self.proposal {
-                Some(seq) => self.proposal_page(seq),
-                None => self.proposals(),
-            },
-            Page::System => self.system(),
-            Page::Commands => self.commands(),
-        };
-        let mut content = widget::column::with_capacity(3).spacing(spacing.space_m).max_width(960);
-        if let Some(what) = &self.busy {
-            content = content.push(widget::text::body(format!("Working: {what}…")));
+    /// A program the page starts that could not start, said on the page.
+    fn said_if_not(&mut self, r: anyhow::Result<()>) {
+        if let Err(e) = r {
+            self.note = Some((app::said(&e), true));
         }
-        if let Some((text, failed)) = &self.note {
-            content = content.push(note(text, *failed));
-        }
-        content = content.push(body);
-        widget::scrollable(widget::container(content).width(Length::Fill).center_x(Length::Fill).padding(spacing.space_m)).into()
     }
-}
 
-/// A configuration's `| display set` lines, by setting.
-fn values(shown: &str) -> Values {
-    let mut out = Values::new();
-    for (path, value) in app::settings_of(shown) {
-        out.entry(path).or_default().push(value);
-    }
-    out
-}
-
-/// The words that may follow a place, without what is not a word.
-fn words_of(c: &[Choice]) -> impl Iterator<Item = &Choice> {
-    c.iter().filter(|c| !c.is_placeholder() && c.word != "|")
-}
-
-
-
-impl Settings {
     fn page(&self) -> Page {
         self.nav.active_data::<Page>().copied().unwrap_or(Page::Overview)
+    }
+
+    /// The page's name, at the top of the content column as COSMIC Settings has it.
+    fn page_title(&self) -> &'static str {
+        match self.page() {
+            Page::Overview => "Overview",
+            Page::Configuration => "Configuration",
+            Page::History => "Ledger",
+            Page::Proposals => "Proposals",
+            Page::Apps => "Apps",
+            Page::Desktop => "Desktop capture",
+            Page::Secrets => "Secrets",
+            Page::Agent => "Agent",
+            Page::Activity => "Agent activity",
+            Page::System => "System",
+            Page::Commands => "Console",
+        }
     }
 
     fn go(&mut self, page: Page) {
@@ -1060,6 +1266,24 @@ impl Settings {
     fn close_drawer(&mut self) {
         self.selected = None;
         self.set_show_context(false);
+    }
+
+    /// How many lines of the draft's comparison would be lost: the `+`/`-` lines, not a header's.
+    fn discarded_changes(&self) -> usize {
+        match self.outputs.get(COMPARE) {
+            Some(Loaded::Got(text)) => text
+                .lines()
+                .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++") && !l.starts_with("---"))
+                .count(),
+            _ => 0,
+        }
+    }
+
+    /// A commit landed: what the form held was for that commit, not the next.
+    fn commit_form_done(&mut self) {
+        self.comment.clear();
+        self.at.clear();
+        self.confirmed = false;
     }
 
     fn tab(&self) -> Tab {
@@ -1079,7 +1303,7 @@ impl Settings {
         match self.page() {
             Page::Overview => tasks.push(cosmic::task::future(async { Message::Machine(blocking(app::machine).await) })),
             Page::History => {
-                tasks.push(cosmic::task::future(async { Message::History(blocking(|| app::history(HISTORY)).await) }));
+                tasks.push(cosmic::task::future(async { Message::History(blocking(|| app::history_page(HISTORY)).await) }));
                 tasks.push(self.read(At::Read, COMMITS.into()));
             }
             Page::Proposals => tasks.push(cosmic::task::future(async { Message::Proposals(blocking(app::proposals).await) })),
@@ -1095,6 +1319,8 @@ impl Settings {
                 Tab::Earlier => tasks.push(self.read(At::Read, COMMITS.into())),
             },
             Page::Desktop => tasks.push(cosmic::task::future(async { Message::DesktopLoaded(blocking(app::desktop_status).await) })),
+            Page::Secrets => tasks.push(secrets::load()),
+            Page::Activity => tasks.push(activity::load()),
             Page::Apps => {
                 tasks.push(cosmic::task::future(async { Message::Apps(blocking(app::installed_apps).await) }));
                 tasks.push(self.read(At::Read, ACTIVE.into()));
@@ -1109,6 +1335,7 @@ impl Settings {
                 }
             }
             Page::Commands => tasks.push(self.offer()),
+            Page::Agent => tasks.push(cosmic::task::future(async { Message::AgentLoaded(off(agent_look).await.and_then(|r| r)) })),
         }
         Task::batch(tasks)
     }
@@ -1207,7 +1434,7 @@ impl Settings {
     fn output(&self, command: &str) -> Element<'_, Message> {
         match self.outputs.get(command) {
             None | Some(Loaded::Waiting) => waiting(),
-            Some(Loaded::Failed(why)) => failed(why),
+            Some(Loaded::Failed(why)) => failed(why, command, Message::Retry(command.to_string())),
             Some(Loaded::Got(text)) => widget::text::monotext(text.trim_end().to_string()).width(Length::Fill).into(),
         }
     }
@@ -1215,7 +1442,7 @@ impl Settings {
     fn diff(&self, command: &str) -> Element<'_, Message> {
         match self.outputs.get(command) {
             None | Some(Loaded::Waiting) => waiting(),
-            Some(Loaded::Failed(why)) => failed(why),
+            Some(Loaded::Failed(why)) => failed(why, command, Message::Retry(command.to_string())),
             Some(Loaded::Got(text)) => diff_view(text),
         }
     }
@@ -1243,6 +1470,11 @@ impl Settings {
             col = col.push(widget::text::body(self.help.clone()));
         }
         let draft = self.draft.get(path);
+        if !path.is_empty() {
+            let place = path.join(" ");
+            let value = draft.map(|v| v.join(", ")).unwrap_or_else(|| "not set".into());
+            col = col.push(widget::button::text("Ask the agent about this setting").on_press(Message::AskAgentSetting(place, value)));
+        }
         let active = self.active.get(path);
 
         // A switch, a box for a value, or the choices: as what may follow this setting says.
@@ -1273,25 +1505,25 @@ impl Settings {
             }
             let words: Vec<&Choice> = all.into_iter().filter(|c| wanted.is_empty() || c.word.to_lowercase().contains(&wanted) || c.help.to_lowercase().contains(&wanted)).collect();
             if !words.is_empty() {
-                let mut list = settings::section().title("Choose");
+                let mut list = settings::section().title("Values");
                 for c in words.iter().take(LISTED) {
                     let row = settings::item_row(vec![
                         widget::column::with_capacity(2).push(widget::text::body(app::label(&c.word))).push(widget::text::caption(c.help.clone())).width(Length::Fill).into(),
                         icon::from_name("go-next-symbolic").size(16).icon().into(),
                     ])
                     .spacing(spacing.space_s);
-                    list = list.add(widget::mouse_area(row).on_press(Message::Pick(path.clone(), c.word.clone())));
+                    list = list.add(widget::button::custom(row).class(cosmic::theme::Button::Text).width(Length::Fill).on_press(Message::Pick(path.clone(), c.word.clone())));
                 }
                 col = col.push(list);
             }
             if self.own.len() == 1 && self.own[0].word == "<[Enter]>" && draft.is_none() {
-                col = col.push(widget::button::suggested("Use this value").on_press(Message::Act(At::Draft, self.line_at("set", path, None))));
+                col = col.push(widget::button::suggested("Set value").on_press(Message::Act(At::Draft, self.line_at("set", path, None))));
             }
         }
 
         // What it is set to, each value removable.
         if let Some(values) = draft {
-            let mut section = settings::section().title("In your draft");
+            let mut section = settings::section().title("In the candidate");
             for v in values {
                 let control: Element<'_, Message> = if values.len() > 1 {
                     widget::button::icon(icon::from_name("edit-delete-symbolic")).tooltip("Remove this one").on_press(Message::Act(At::Draft, self.line_at("delete", path, Some(v)))).into()
@@ -1304,20 +1536,20 @@ impl Settings {
         }
         if active != draft {
             let in_effect = active.map_or("Not set".to_string(), |v| v.join(", "));
-            col = col.push(widget::column::with_capacity(2).push(widget::text::heading("In effect now")).push(widget::text::monotext(in_effect)).spacing(spacing.space_xxs));
+            col = col.push(widget::column::with_capacity(2).push(widget::text::heading("Active")).push(widget::text::monotext(in_effect)).spacing(spacing.space_xxs));
         }
 
         let mut buttons = widget::row::with_capacity(2).spacing(spacing.space_xs);
         if active != draft {
-            buttons = buttons.push(widget::button::standard("Undo my change").on_press(Message::Act(At::Draft, format!("rollback 0 {}", app::line(&path.iter().map(String::as_str).collect::<Vec<_>>())))));
+            buttons = buttons.push(widget::button::standard("Revert setting").on_press(Message::Act(At::Draft, format!("rollback 0 {}", app::line(&path.iter().map(String::as_str).collect::<Vec<_>>())))));
         }
         let anything_here = !path.is_empty() && (draft.is_some() || self.draft.keys().any(|k| k.len() > path.len() && k[..path.len()] == **path));
         if anything_here {
-            buttons = buttons.push(widget::button::destructive("Remove").on_press(Message::Act(At::Draft, self.line_at("delete", path, None))));
+            buttons = buttons.push(widget::button::destructive("Delete setting").on_press(Message::Act(At::Draft, self.line_at("delete", path, None))));
         }
         col = col.push(buttons);
         if !path.is_empty() {
-            col = col.push(widget::text::caption(format!("The same as: set {}", path.join(" "))));
+            col = col.push(cli_caption(&format!("set {}", path.join(" "))));
         }
         col.into()
     }
@@ -1328,14 +1560,11 @@ impl Settings {
         let spacing = cosmic::theme::spacing();
         let g = match &self.glance {
             Loaded::Waiting => return waiting(),
-            Loaded::Failed(why) => return failed(why),
+            Loaded::Failed(why) => return failed(why, "show system alarms", Message::Refresh),
             Loaded::Got(g) => g,
         };
-        let (mark, colour, headline) = if g.well {
-            ("emblem-ok-symbolic", Colour::Good, "This machine is exactly as its history says")
-        } else {
-            ("dialog-warning-symbolic", Colour::Warn, "This machine needs a look")
-        };
+        let headline = app::overview_headline(g.well);
+        let (mark, colour) = if g.well { ("emblem-ok-symbolic", Colour::Good) } else { ("dialog-warning-symbolic", Colour::Warn) };
         let banner = widget::row::with_capacity(2)
             .push(colour.icon(mark, 32))
             .push(widget::column::with_capacity(2).push(widget::text::title3(headline)).push(widget::text::body(format!("TorqOS {}", g.version))))
@@ -1344,36 +1573,19 @@ impl Settings {
         let mut page = widget::column::with_capacity(3).push(banner).spacing(spacing.space_l);
 
         let mut waiting_on = settings::section().title("Waiting for you");
-        let mut any = false;
-        if let Some(c) = &g.confirm {
-            any = true;
-            let label = if matches!(g.needs, Needs::Restart(_)) { "Confirm, then restart" } else { "Confirm" };
-            waiting_on = waiting_on.add(attention(format!("Change #{} rolls back at {} unless you confirm it.", c.seq, c.deadline), widget::button::suggested(label).on_press(Message::Confirm)));
+        let rows = app::overview_waiting(g);
+        for (text, b) in &rows {
+            let (label, message) = (b.label(), match b {
+                app::WaitButton::Confirm { .. } => Message::Confirm,
+                app::WaitButton::Restart => Message::Restart,
+                app::WaitButton::LogOut => Message::LogOut,
+                app::WaitButton::ReviewDraft => Message::Review,
+                app::WaitButton::ReviewProposals => Message::Approve,
+            });
+            let button = if matches!(b, app::WaitButton::Confirm { .. }) { widget::button::suggested(label) } else { widget::button::standard(label) };
+            waiting_on = waiting_on.add(attention(text.clone(), button.on_press(message)));
         }
-        match (&g.needs, g.needs.line()) {
-            (Needs::Restart(_), Some(l)) => {
-                any = true;
-                waiting_on = waiting_on.add(attention(l, widget::button::standard("Restart…").on_press(Message::Restart)));
-            }
-            (Needs::LogOut(_), Some(l)) => {
-                any = true;
-                waiting_on = waiting_on.add(attention(l, widget::button::standard("Log out…").on_press(Message::LogOut)));
-            }
-            _ => {}
-        }
-        if g.draft {
-            any = true;
-            waiting_on = waiting_on.add(attention("You have changes not yet committed.".to_string(), widget::button::standard("Review").on_press(Message::Review)));
-        }
-        if g.waiting.0 > 0 {
-            any = true;
-            let mut s = if g.waiting.0 == 1 { "A proposal is waiting for you.".to_string() } else { format!("{} proposals are waiting for you.", g.waiting.0) };
-            if g.waiting.1 > 0 {
-                s.push_str(&format!(" {} came from a session that read untrusted content.", g.waiting.1));
-            }
-            waiting_on = waiting_on.add(attention(s, widget::button::standard("Review").on_press(Message::Approve)));
-        }
-        if any {
+        if !rows.is_empty() {
             page = page.push(waiting_on);
         }
 
@@ -1381,15 +1593,19 @@ impl Settings {
             page = page.push(widget::text::body(n));
         }
         // `show system alarms`, line by line, as it prints them.
-        let mut alarms = settings::section().title("Status");
+        let mut alarms = settings::section().title("Alarms");
         match &self.machine {
             Loaded::Got(m) => {
-                let lines = m.alarms.lines().map(str::trim).filter(|l| !l.is_empty() && !(m.well && l.trim_start_matches("✓ ").trim_end_matches('.') == headline));
-                for l in lines {
-                    alarms = alarms.add(settings::item_row(vec![widget::text::body(l.to_string()).width(Length::Fill).into()]));
+                for (l, askable) in app::alarm_rows(&m.alarms, m.well, headline) {
+                    let mut row = vec![widget::text::body(l.clone()).width(Length::Fill).into()];
+                    // An alarm, not the all-well line: the agent can look at it.
+                    if askable {
+                        row.push(widget::button::text("Ask the agent").on_press(Message::AskAgentAlarm(l)).into());
+                    }
+                    alarms = alarms.add(settings::item_row(row).align_y(Alignment::Center));
                 }
             }
-            Loaded::Failed(why) => alarms = alarms.add(failed(why)),
+            Loaded::Failed(why) => alarms = alarms.add(failed(why, "show system alarms", Message::Refresh)),
             Loaded::Waiting => alarms = alarms.add(waiting()),
         }
         page.push(alarms).into()
@@ -1438,13 +1654,14 @@ impl Settings {
         if let Some(v) = on_off {
             let at = path.clone();
             line = line.push(widget::toggler(v == "true").on_toggle(move |on| Message::SetAt(at.clone(), on)));
-            return settings::item_row(vec![widget::mouse_area(line.width(Length::Fill)).on_press(Message::Select(path.clone())).into()]).into();
+            let line = widget::button::custom(line).class(cosmic::theme::Button::Text).width(Length::Fill).on_press(Message::Select(path.clone()));
+            return settings::item_row(vec![line.into()]).into();
         }
         if let Some(v) = values {
             line = line.push(widget::text::body(v.join(", ")));
         }
         line = line.push(icon::from_name("go-next-symbolic").size(16).icon());
-        widget::mouse_area(settings::item_row(vec![line.into()])).on_press(Message::Select(path.clone())).into()
+        widget::button::custom(settings::item_row(vec![line.into()])).class(cosmic::theme::Button::Text).width(Length::Fill).on_press(Message::Select(path.clone())).into()
     }
 
     fn settings_tab(&self) -> Element<'_, Message> {
@@ -1483,7 +1700,7 @@ impl Settings {
         }
         let mut right = widget::column::with_capacity(cards.len() + 2).spacing(spacing.space_m).width(Length::Fill);
         if cards.is_empty() {
-            right = right.push(widget::text::body(if self.filter.trim().is_empty() { "Nothing is set here yet." } else { "Nothing that is set matches. Press Enter to search every setting." }));
+            right = right.push(widget::text::body(if self.filter.trim().is_empty() { "No settings in this area." } else { "No matches. Enter searches every setting." }));
         }
         for (card, rows) in cards {
             let mut section = settings::section().title(card);
@@ -1496,7 +1713,7 @@ impl Settings {
         if !terms.is_empty() && self.outputs.contains_key(&format!("help {terms}")) {
             right = right.push(self.output(&format!("help {terms}")));
         }
-        right = right.push(widget::row::with_capacity(1).push(widget::button::standard("Add a setting").on_press(Message::AddSetting)));
+        right = right.push(widget::row::with_capacity(1).push(widget::button::standard("Add setting").on_press(Message::AddSetting)));
 
         widget::column::with_capacity(3)
             .spacing(spacing.space_m)
@@ -1510,63 +1727,81 @@ impl Settings {
         let unchanged = matches!(self.outputs.get(COMPARE), Some(Loaded::Got(t)) if t.starts_with("No changes"));
         let mut page = widget::column::with_capacity(3).spacing(spacing.space_l);
         if unchanged {
-            return page.push(widget::text::body("Your draft is the configuration in effect: nothing to commit.")).into();
+            return page.push(widget::text::body("No uncommitted changes.")).push(cli_caption(COMPARE)).into();
         }
         page = page.push(self.diff(COMPARE));
-        let mut commit = settings::section().title("Commit");
-        commit = commit.add(settings::item::builder("Comment").description("What the change is for: it goes in the history").control(widget::text_input("Optional", &self.comment).on_input(Message::Comment).width(Length::FillPortion(2))));
-        commit = commit.add(settings::item::builder("Roll back unless confirmed").description("If the change cuts you off, the machine undoes it by itself").control(widget::toggler(self.confirmed).on_toggle(Message::Confirmed)));
-        if self.confirmed {
-            commit = commit.add(settings::item::builder("Minutes to confirm in").control(widget::text_input("10", &self.minutes).on_input(Message::Minutes).width(Length::Fixed(80.0))));
+        if matches!(self.outputs.get(COMPARE), Some(Loaded::Got(_))) {
+            page = page.push(widget::button::text("Ask the agent about these changes").on_press(Message::AskAgentDraft));
         }
-        commit = commit.add(settings::item::builder("Apply at a later time").description("HH:MM, or \"YYYY-MM-DD HH:MM\"; approved now, applied then").control(widget::text_input("Now", &self.at).on_input(Message::AtTime).width(Length::FillPortion(2))));
+        let mut commit = settings::section().title("Commit");
+        commit = commit.add(settings::item::builder("Comment").description("The commit message: it goes in the ledger").control(widget::text_input("Optional", &self.comment).on_input(Message::Comment).width(Length::FillPortion(2))));
+        commit = commit.add(settings::item::builder("Commit confirmed").description("Auto-rollback after the minutes below unless confirmed").control(widget::toggler(self.confirmed).on_toggle(Message::Confirmed)));
+        if self.confirmed {
+            commit = commit.add(settings::item::builder("Minutes to confirm in").description("commit confirmed <min>").control(widget::text_input("10", &self.minutes).on_input(Message::Minutes).width(Length::Fixed(80.0))));
+        }
+        commit = commit.add(settings::item::builder("Commit at").description("commit at <time>: HH:MM, or \"YYYY-MM-DD HH:MM\"; approved now, applied then").control(widget::text_input("Now", &self.at).on_input(Message::AtTime).width(Length::FillPortion(2))));
         page = page.push(commit);
         page = page.push(
             widget::row::with_capacity(3)
-                .push(widget::button::suggested("Commit…").on_press(Message::Commit))
-                .push(widget::button::standard("Check it builds").on_press(Message::Act(At::Draft, "commit check".into())))
-                .push(widget::button::destructive("Discard my changes").on_press(Message::Act(At::Draft, "rollback 0".into())))
+                .push(widget::column::with_capacity(2).spacing(spacing.space_xxs)
+                    .push(Element::from(widget::button::suggested("Commit…").on_press(Message::Commit)))
+                    .push(cli_caption("commit")))
+                .push(widget::column::with_capacity(2).spacing(spacing.space_xxs)
+                    .push(Element::from(widget::button::standard("Commit check").on_press(Message::Act(At::Draft, "commit check".into()))))
+                    .push(cli_caption("commit check")))
+                .push(widget::column::with_capacity(2).spacing(spacing.space_xxs)
+                    .push(Element::from(widget::button::destructive("Rollback 0 (discard)").on_press(Message::Discard)))
+                    .push(cli_caption("rollback 0")))
                 .spacing(spacing.space_xs),
         );
-        page.push(widget::text::caption("Commit shows you the change, then asks for your approval in COSMIC's own password dialog.")).into()
+        page.push(widget::text::caption("Commit shows the diff, then asks for your password in COSMIC's dialog.")).into()
     }
 
     fn earlier_tab(&self) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
         let mut page = widget::column::with_capacity(3).spacing(spacing.space_l);
-        page = page.push(widget::text::body("Every configuration this machine has had. Loading one puts it in your draft: you review it and commit it like any change."));
+        page = page.push(widget::text::caption("Every configuration this machine has had. Load one into the candidate, review it, commit it."));
         if let Some(n) = self.comparing {
-            page = page.push(widget::text::heading(format!("Configuration {n}, against the one in effect")));
+            page = page.push(widget::text::heading(format!("Generation {n} against the active configuration")));
             page = page.push(self.diff(&format!("show system rollback {n} compare 0")));
         }
         let mut earlier = settings::section();
         match self.outputs.get(COMMITS) {
             Some(Loaded::Got(t)) => {
-                for (n, text) in app::configurations(t).into_iter().skip(1).take(50) {
+                let configurations = app::configurations(t);
+                let total = configurations.len().saturating_sub(1);
+                for (n, text) in configurations.into_iter().skip(1).take(50) {
                     earlier = earlier.add(
                         settings::item_row(vec![
                             widget::text::body(text).width(Length::Fill).into(),
                             widget::button::standard("Compare").on_press(Message::Compare(n)).into(),
-                            widget::button::standard("Load into draft").on_press(Message::Act(At::Draft, format!("rollback {n}"))).into(),
+                            widget::button::standard("Load into candidate").on_press(Message::Act(At::Draft, format!("rollback {n}"))).into(),
                         ])
                         .spacing(spacing.space_s),
                     );
                 }
+                if total > 50 {
+                    earlier = earlier.add(settings::item_row(vec![widget::text::caption(format!(
+                        "Showing the latest 50 of {total} generations. In a terminal: show system commit lists them all."
+                    ))
+                    .width(Length::Fill)
+                    .into()]));
+                }
             }
-            Some(Loaded::Failed(why)) => earlier = earlier.add(failed(why)),
+            Some(Loaded::Failed(why)) => earlier = earlier.add(failed(why, "show system commit", Message::Refresh)),
             _ => earlier = earlier.add(waiting()),
         }
         page.push(earlier).into()
     }
 
     fn history(&self) -> Element<'_, Message> {
-        let rows = match &self.history {
+        let (rows, total) = match &self.history {
             Loaded::Waiting => return waiting(),
-            Loaded::Failed(why) => return failed(why),
-            Loaded::Got(rows) => rows,
+            Loaded::Failed(why) => return failed(why, "show system ledger", Message::Refresh),
+            Loaded::Got(got) => got,
         };
         if rows.is_empty() {
-            return widget::text::body("Nothing has changed yet.").into();
+            return widget::text::body("No changes yet.").into();
         }
         let spacing = cosmic::theme::spacing();
         // Newest first, a section per day; each change as `show system ledger` says it.
@@ -1578,13 +1813,21 @@ impl Settings {
             }
         }
         let mut page = widget::column::with_capacity(days.len() + 1).spacing(spacing.space_l);
-        page = page.push(widget::text::body("Every change this machine has been through. Choose one to see exactly what it did."));
+        page = page.push(widget::text::caption("The ledger. Every change this machine has been through. Choose one to see its diff."));
+        page = page.push(widget::text::caption("Times: local. The ledger's own output: UTC."));
         for (day, list) in days {
             let mut section = settings::section().title(day);
             for r in list {
                 section = section.add(change(r));
             }
             page = page.push(section);
+        }
+        if *total > rows.len() {
+            page = page.push(widget::text::caption(format!(
+                "Showing the latest {} of {} changes. In a terminal: show system ledger 10000 lists the latest 10000, and show system ledger <count> shows fewer.",
+                rows.len(),
+                total
+            )));
         }
         page.into()
     }
@@ -1593,33 +1836,34 @@ impl Settings {
     fn change_page(&self, seq: u64) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
         let row = match &self.history {
-            Loaded::Got(rows) => rows.iter().find(|r| r.seq == seq),
+            Loaded::Got((rows, _)) => rows.iter().find(|r| r.seq == seq),
             _ => None,
         };
         let mut page = widget::column::with_capacity(5).spacing(spacing.space_m);
-        page = page.push(widget::button::text("‹ History").on_press(Message::Back));
+        page = page.push(widget::button::text("‹ Ledger").on_press(Message::Back));
         let Some(r) = row else { return page.push(waiting()).into() };
         page = page.push(widget::text::title3(r.text.clone()));
         let mut detail = format!("#{} · {} {}", r.seq, r.day, r.time);
         if !r.who.is_empty() {
             detail.push_str(&format!(" · {}", r.who));
         }
-        if r.tainted {
-            detail.push_str(" · ⚠ tainted: made after reading untrusted content");
+        if let Some(origin) = r.origin {
+            detail.push_str(&format!(" · ⚠ {origin}"));
         }
         page = page.push(widget::text::caption(detail));
         if r.undoable {
-            page = page.push(widget::button::standard("Undo this change…").on_press(Message::Act(At::Read, format!("request system revert {}", r.seq))));
+            page = page.push(widget::button::standard("Revert change…").on_press(Message::Act(At::Read, format!("request system revert {}", r.seq))));
+            page = page.push(cli_caption(&format!("request system revert {}", r.seq)));
         }
         let Some((older, newer)) = self.change_configurations() else {
-            return page.push(widget::text::body("This entry made no new configuration: there is nothing to compare.")).into();
+            return page.push(widget::text::body("This entry made no new generation, so there is no diff.")).into();
         };
         let plain = format!("show system rollback {older} compare {newer}");
         let tab = self.diff_tabs.active_data::<DiffTab>().copied().unwrap_or(DiffTab::Plain);
         page = page.push(widget::tab_bar::horizontal(&self.diff_tabs).on_activate(Message::DiffTab));
         page.push(match tab {
             DiffTab::Plain => match self.outputs.get(&plain) {
-                Some(Loaded::Got(t)) if t.starts_with("No differences") => Element::from(widget::text::body("No settings changed: this change moved the software (TorqOS or NixOS). Exact files shows how.")),
+                Some(Loaded::Got(t)) if t.starts_with("No differences") => Element::from(widget::text::body("No setting changed: this commit moved the software. Files shows how.")),
                 _ => self.diff(&plain),
             },
             DiffTab::Files => self.diff(&format!("{plain} | display diff")),
@@ -1632,26 +1876,40 @@ impl Settings {
         let mut page = widget::column::with_capacity(3).spacing(spacing.space_l);
         match &self.proposals {
             Loaded::Waiting => page = page.push(waiting()),
-            Loaded::Failed(why) => page = page.push(failed(why)),
-            Loaded::Got(list) if list.is_empty() => page = page.push(widget::text::body("No proposals are waiting. When the agent proposes a change, you review it here.")),
+            Loaded::Failed(why) => page = page.push(failed(why, "show system proposals", Message::Refresh)),
+            Loaded::Got(list) if list.is_empty() => {
+                page = page.push(widget::text::body("No proposals waiting.")).push(cli_caption("show system proposals"));
+            }
             Loaded::Got(list) => {
                 let mut section = settings::section().title("Waiting for you");
                 for p in list {
-                    let mut who = format!("Proposed by {}", p.by);
-                    if p.tainted {
-                        who.push_str(" · ⚠ tainted: made after reading untrusted content");
+                    let mut text = widget::column::with_capacity(3).push(widget::text::body(p.heading()));
+                    if let Some(facts) = p.facts() {
+                        text = text.push(widget::text::caption(facts));
+                    }
+                    // The proposer's words: the first line of them, marked, in the font the page of the proposal uses.
+                    let says = p.says(app::PROPOSAL_LIST_COLUMNS);
+                    if let Some(first) = says.first() {
+                        let more = if says.len() > 1 { "…" } else { "" };
+                        text = text.push(widget::text::monotext(format!("{first}{more}")).size(12).wrapping(cosmic::iced::widget::text::Wrapping::None));
                     }
                     let row = settings::item_row(vec![
-                        widget::column::with_capacity(2).push(widget::text::body(format!("#{}  {}", p.seq, p.reason))).push(widget::text::caption(who)).width(Length::Fill).into(),
+                        text.width(Length::Fill).into(),
                         icon::from_name("go-next-symbolic").size(16).icon().into(),
                     ])
                     .spacing(spacing.space_s);
-                    section = section.add(widget::mouse_area(row).on_press(Message::OpenProposal(p.seq)));
+                    // Decline beside one of the person's own agent's (torqcli shows the proposal and asks first);
+                    // anyone else's an administrator declines in torqcli. The row opens what it does.
+                    let mut cells: Vec<Element<'_, Message>> = vec![widget::button::custom(row).class(cosmic::theme::Button::Text).width(Length::Fill).on_press(Message::OpenProposal(p.seq)).into()];
+                    if let Some(line) = app::decline_offer(p.seq, p.yours) {
+                        cells.push(widget::button::destructive("Decline…").on_press(Message::Act(At::Read, line)).into());
+                    }
+                    section = section.add(settings::item_row(cells).spacing(spacing.space_s).align_y(Alignment::Center));
                 }
                 page = page.push(section);
             }
         }
-        page.push(actions(app::AGENT)).into()
+        page.into()
     }
 
     /// One proposal: what it does, and applying it.
@@ -1661,54 +1919,80 @@ impl Settings {
         page = page.push(widget::button::text("‹ Proposals").on_press(Message::Back));
         if let Loaded::Got(list) = &self.proposals {
             if let Some(p) = list.iter().find(|p| p.seq == seq) {
-                page = page.push(widget::text::title3(p.reason.clone()));
-                let mut who = format!("#{} · proposed by {}", p.seq, p.by);
-                if p.tainted {
-                    who.push_str(" · ⚠ tainted: made after reading untrusted content");
+                page = page.push(widget::text::title3(p.heading()));
+                if let Some(facts) = p.facts() {
+                    page = page.push(widget::text::caption(facts));
                 }
-                page = page.push(widget::text::caption(who));
+                // Under the broker's facts and apart from them, as the approval dialog draws an agent's words: each
+                // line as `torq::app` broke it, never wrapped again here, so each keeps its mark.
+                let says = p.says(app::PROPOSAL_SAYS_COLUMNS);
+                if says.is_empty() {
+                    page = page.push(widget::text::caption("The proposer gave no reason."));
+                } else {
+                    let mut words = widget::column::with_capacity(says.len());
+                    for line in says {
+                        words = words.push(widget::text::monotext(line).size(12).wrapping(cosmic::iced::widget::text::Wrapping::None));
+                    }
+                    page = page.push(widget::text::caption(app::PROPOSER_SAYS)).push(widget::container(words).padding(spacing.space_xs).width(Length::Fill).class(cosmic::theme::Container::Secondary));
+                }
             }
         }
-        page = page.push(widget::button::suggested("Review and apply…").on_press(Message::Act(At::Read, format!("request system apply {seq}"))));
-        page = page.push(widget::text::heading("What it does"));
+        // Decline only on one of the person's own agent's (as on the list); torqcli shows it and asks first.
+        let yours = matches!(&self.proposals, Loaded::Got(list) if list.iter().any(|p| p.seq == seq && p.yours));
+        let apply = app::apply_line(seq);
+        let decline = app::decline_offer(seq, yours);
+        let mut buttons = widget::row::with_capacity(2).spacing(spacing.space_xs).push(widget::button::suggested("Review and apply…").on_press(Message::Act(At::Read, apply.clone())));
+        if let Some(line) = &decline {
+            buttons = buttons.push(widget::button::destructive("Decline…").on_press(Message::Act(At::Read, line.clone())));
+        }
+        page = page.push(buttons);
+        page = page.push(cli_caption(&apply));
+        if let Some(line) = decline {
+            page = page.push(cli_caption(&line));
+        }
+        page = page.push(widget::text::heading("Diff"));
         page.push(self.diff(&format!("proposal {seq}"))).into()
     }
 
     fn desktop_page(&self) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
         let mut page = widget::column::with_capacity(4).spacing(spacing.space_m);
-        page = page.push(widget::text::body(
-            "Your desktop's look and feel (theme, panel, dock, wallpaper, shortcuts) kept in your own configuration: a machine rebuilt from it comes back looking the same, and each save is in the history, undoable. It is yours: no password.",
+        page = page.push(widget::text::caption(
+            "COSMIC's theme, panel, dock, wallpaper and shortcuts, kept in your user tier. Each capture is a commit in the ledger.",
         ));
         let s = match &self.desktop {
             Some(Loaded::Got(s)) => s,
-            Some(Loaded::Failed(why)) => return failed(why),
+            Some(Loaded::Failed(why)) => return failed(why, "request system desktop save", Message::Refresh),
             _ => return waiting(),
         };
         let automatic = s.saving == app::Saving::Automatic;
         let toggle = widget::toggler(automatic).on_toggle(|on| Message::DesktopSaving(if on { app::Saving::Automatic } else { app::Saving::Manual }));
-        let state = if s.unsaved.is_empty() {
-            format!("Saved: {} settings, nothing new since", s.saved)
-        } else {
-            format!("Not saved yet: {}", app::desktop_words(&s.unsaved))
-        };
-        let mut save = widget::button::suggested("Save now");
+        let state = app::desktop_state(&s.unsaved, &s.waiting, s.saved);
+        let mut save = widget::button::suggested("Commit now");
         if self.busy.is_none() {
             save = save.on_press(Message::DesktopSave);
         }
         page = page.push(
             settings::section()
-                .title("Saving")
-                .add(settings::item::builder("Save automatically").description("Your changes are saved by themselves, within 15 minutes. Off: only when you press Save now.").control(toggle))
-                .add(settings::item::builder(state).description("request system desktop save").control(save)),
+                .title("Capture")
+                .add(settings::item::builder("Capture automatically").description("Commits COSMIC's settings to your user tier within 15 minutes.").control(toggle))
+                .add(settings::item_row(vec![cli_caption(if automatic { "request system desktop saving manual" } else { "request system desktop saving automatic" })]))
+                .add(settings::item_row(vec![widget::column::with_capacity(2)
+                    .push(widget::text::body(state))
+                    .push(cli_caption("request system desktop save"))
+                    .width(Length::Fill)
+                    .into(), save.into()])),
         );
-        if s.to_apply > 0 {
-            page = page.push(widget::text::caption(format!("{} settings from your configuration are still to be put on this desktop: at your next login, or now with Save now.", s.to_apply)));
+        if let Some(n) = app::desktop_to_apply(s.to_apply) {
+            page = page.push(widget::text::caption(n));
+        }
+        if let Some(w) = app::desktop_waiting(&s.waiting) {
+            page = page.push(widget::text::caption(w));
         }
         if let Some(t) = app::desktop_taking_out(&s.to_take_out) {
-            page = page.push(widget::text::caption(format!("{t} Save now does it now.")));
+            page = page.push(widget::text::caption(format!("{t} Commit now does it now.")));
         }
-        page.push(widget::text::caption("Left out: other programs' settings (only COSMIC's own are kept), and what is this machine's rather than yours: which display the panel and dock are on, and when the machine sleeps.")).into()
+        page.push(widget::text::caption("Captured: COSMIC theme, panel, dock, wallpaper, shortcuts. Not captured: other apps' settings. Machine tier: display assignment and sleep.")).into()
     }
 
     fn apps_page(&self) -> Element<'_, Message> {
@@ -1734,8 +2018,8 @@ impl Settings {
             widget::row::with_capacity(2)
                 .spacing(spacing.space_xs)
                 .align_y(Alignment::Center)
-                .push(widget::search_input("Find an app to install", &self.app_search).on_input(Message::AppSearch).on_clear(Message::AppSearch(String::new())).on_submit(|_| Message::FindApp).width(Length::Fill))
-                .push(widget::button::suggested("Search").on_press(Message::FindApp)),
+                .push(widget::search_input("Search apps", &self.app_search).on_input(Message::AppSearch).on_clear(Message::AppSearch(String::new())).on_submit(|_| Message::FindApp).width(Length::Fill))
+                .push(widget::button::standard("Search").on_press(Message::FindApp)),
         );
         let installed: Vec<&App> = match &self.apps {
             Loaded::Got(a) => a.iter().collect(),
@@ -1745,15 +2029,14 @@ impl Settings {
             let mut section = settings::section().title("Results");
             match found {
                 Loaded::Waiting => section = section.add(waiting()),
-                Loaded::Failed(why) => section = section.add(failed(why)),
+                Loaded::Failed(why) => section = section.add(failed(why, "show packages", Message::Refresh)),
                 Loaded::Got(list) if list.is_empty() => section = section.add(widget::text::body("Nothing found.")),
                 Loaded::Got(list) => {
                     for a in list {
                         let have = installed.iter().any(|i| i.id == a.id);
-                        let action: Element<'_, Message> = if have {
-                            widget::text::caption("Installed").into()
-                        } else {
-                            widget::button::standard("Install").on_press_maybe(idle.then(|| Message::Install(a.id.clone()))).into()
+                        let action: Element<'_, Message> = match app::row_offer(have, idle) {
+                            None => widget::text::caption("Installed").into(),
+                            Some(enabled) => widget::button::standard("Install").on_press_maybe(enabled.then(|| Message::Install(a.id.clone()))).into(),
                         };
                         section = section.add(app_row(a, app::app_icon(&a.id), action));
                     }
@@ -1763,19 +2046,19 @@ impl Settings {
         }
         match &self.apps {
             Loaded::Waiting => page = page.push(waiting()),
-            Loaded::Failed(why) => page = page.push(failed(why)),
-            Loaded::Got(list) if list.is_empty() => page = page.push(widget::text::body("No apps yet. Search above to find one: it installs just for you, with no password.")),
+            Loaded::Failed(why) => page = page.push(failed(why, "show packages", Message::Refresh)),
+            Loaded::Got(list) if list.is_empty() => page = page.push(widget::text::body("No apps installed. Search to install one in your profile. No password.")),
             Loaded::Got(list) => {
                 let mut section = settings::section().title("Your apps");
                 for a in list {
                     let action = widget::row::with_capacity(2)
                         .spacing(spacing.space_xs)
                         .push(widget::button::standard("Open").on_press(Message::OpenApp(a.id.clone())))
-                        .push(widget::button::destructive("Remove").on_press_maybe(idle.then(|| Message::Uninstall(a.id.clone()))));
+                        .push(widget::button::standard("Remove").on_press_maybe(idle.then(|| Message::Uninstall(a.id.clone()))));
                     section = section.add(app_row(a, app::app_icon(&a.id), action.into()));
                 }
                 page = page.push(section);
-                page = page.push(widget::text::caption("Your apps are remembered in your configuration, so they come back on a rebuilt machine. What they saved stays in your home folder when you remove them."));
+                page = page.push(widget::text::caption("Apps are in your configuration, so they return on a rebuild. Removing one leaves its data in your home."));
             }
         }
         page.into()
@@ -1788,26 +2071,25 @@ impl Settings {
         let path = vec!["users".to_string(), "users".to_string(), me, "packages".to_string()];
         let mine: Vec<String> = self.active.get(&path).cloned().unwrap_or_default();
         let mut page = widget::column::with_capacity(3).spacing(spacing.space_m);
-        page = page.push(widget::text::body("Programs you run in a terminal, like htop or git. They are built into your system, so adding one takes longer than an app."));
+        page = page.push(widget::text::caption("Command-line tools from nixpkgs, built into your system. Adding one rebuilds and takes longer than an app."));
         page = page.push(
             widget::row::with_capacity(2)
                 .spacing(spacing.space_xs)
                 .align_y(Alignment::Center)
-                .push(widget::search_input("Find a tool", &self.tool_search).on_input(Message::ToolSearch).on_clear(Message::ToolSearch(String::new())).on_submit(|_| Message::FindTool).width(Length::Fill))
-                .push(widget::button::suggested("Search").on_press(Message::FindTool)),
+                .push(widget::search_input("Search tools", &self.tool_search).on_input(Message::ToolSearch).on_clear(Message::ToolSearch(String::new())).on_submit(|_| Message::FindTool).width(Length::Fill))
+                .push(widget::button::standard("Search").on_press(Message::FindTool)),
         );
         if let Some(found) = &self.tool_results {
             let mut section = settings::section().title("Results");
             match found {
                 Loaded::Waiting => section = section.add(waiting()),
-                Loaded::Failed(why) => section = section.add(failed(why)),
+                Loaded::Failed(why) => section = section.add(failed(why, "show packages", Message::Refresh)),
                 Loaded::Got(list) if list.is_empty() => section = section.add(widget::text::body("Nothing found.")),
                 Loaded::Got(list) => {
-                    for t in list.iter().take(40) {
-                        let action: Element<'_, Message> = if mine.contains(&t.name) {
-                            widget::text::caption("Added").into()
-                        } else {
-                            widget::button::standard("Add").on_press_maybe(idle.then(|| Message::AddTool(t.name.clone()))).into()
+                    for t in list.iter().take(app::TOOLS_LISTED) {
+                        let action: Element<'_, Message> = match app::row_offer(mine.contains(&t.name), idle) {
+                            None => widget::text::caption("Added").into(),
+                            Some(enabled) => widget::button::standard("Add").on_press_maybe(enabled.then(|| Message::AddTool(t.name.clone()))).into(),
                         };
                         section = section.add(settings::item::builder(t.name.clone()).description(format!("{} · {}", t.version, t.summary)).control(action));
                     }
@@ -1816,11 +2098,11 @@ impl Settings {
             return page.push(section).into();
         }
         if mine.is_empty() {
-            return page.push(widget::text::body("No tools of your own yet.")).into();
+            return page.push(widget::text::body("No command-line tools yet.")).into();
         }
-        let mut section = settings::section().title("Your tools");
+        let mut section = settings::section().title("Command-line tools");
         for name in mine {
-            section = section.add(settings::item::builder(name.clone()).control(widget::button::destructive("Remove").on_press_maybe(idle.then(|| Message::RemoveTool(name.clone())))));
+            section = section.add(settings::item::builder(name.clone()).control(widget::button::standard("Remove").on_press_maybe(idle.then(|| Message::RemoveTool(name.clone())))));
         }
         page.push(section).into()
     }
@@ -1830,7 +2112,7 @@ impl Settings {
         let mut page = widget::column::with_capacity(5).spacing(spacing.space_m);
         let status = match self.outputs.get(REMOTE) {
             Some(Loaded::Got(t)) => t,
-            Some(Loaded::Failed(why)) => return failed(why),
+            Some(Loaded::Failed(why)) => return failed(why, "show system remote", Message::Refresh),
             _ => return waiting(),
         };
         let source = vec!["system".to_string(), "software".to_string(), "torq".to_string(), "source".to_string()];
@@ -1838,7 +2120,7 @@ impl Settings {
             page = page.push(widget::text::caption("This machine builds TorqOS from a folder on its own disk. Your configuration is backed up, but restoring it elsewhere needs a machine that takes TorqOS from its releases."));
         }
         if status.starts_with("No remote") {
-            page = page.push(widget::text::body("Keep a copy of this machine's configuration and its history in a private repository. If the machine is ever lost, a new install can rebuild it from there. Passwords and secrets are never in it."));
+            page = page.push(widget::text::caption("Mirror this machine's configuration and ledger to a private repository. A new install can rebuild from it. Passwords and secrets are never in it."));
             // GitHub, the easy way.
             let mut github = settings::section().title("GitHub");
             match (&self.gh_code, &self.github) {
@@ -1849,7 +2131,7 @@ impl Settings {
                     github = github.add(settings::item::builder(format!("Signed in as {login}")).description("A private repository, for this machine alone").control(widget::row::with_capacity(2).spacing(spacing.space_xs).align_y(Alignment::Center).width(Length::FillPortion(2)).push(widget::text_input("Repository name", &self.repo_name).on_input(Message::RepoName).width(Length::Fill)).push(widget::button::suggested("Create and connect").on_press(Message::GhCreate))));
                 }
                 (None, None) => {
-                    github = github.add(settings::item::builder("Sign in with GitHub").description("In your browser: your GitHub password never touches TorqOS, and TorqOS keeps only a key for the one repository").control(widget::button::suggested("Sign in").on_press(Message::GhStart)));
+                    github = github.add(settings::item::builder("Sign in with GitHub").description("In your browser. Your GitHub password never reaches TorqOS. TorqOS keeps one repository key.").control(widget::button::suggested("Sign in").on_press(Message::GhStart)));
                 }
             }
             page = page.push(github);
@@ -1857,10 +2139,10 @@ impl Settings {
             let new = format!("https://github.com/new?name=torqos-{host}&visibility=private&description=TorqOS%20configuration%20of%20{host}");
             page = page.push(
                 settings::section()
-                    .title("Or use another Git server")
-                    .add(settings::item::builder("1. Create a private repository").description("On GitHub, or any Git server you reach over SSH").control(widget::button::standard("Open GitHub").on_press(Message::OpenUrl(new))))
+                    .title("Other Git server")
+                    .add(settings::item::builder("1. Repository").description("GitHub, or any Git server over SSH.").control(widget::button::standard("Open GitHub").on_press(Message::OpenUrl(new))))
                     .add(
-                        settings::item::builder("2. Paste its SSH address").description("Like git@github.com:you/torqos-laptop.git").control(
+                        settings::item::builder("2. SSH address").description("Like git@github.com:you/torqos-laptop.git").control(
                             widget::row::with_capacity(2)
                                 .spacing(spacing.space_xs)
                                 .align_y(Alignment::Center)
@@ -1870,28 +2152,34 @@ impl Settings {
                         ),
                     ),
             );
-            return page.push(widget::text::caption("Connecting is a change like any other: you review it and commit it, then give the repository this machine's key.")).into();
+            let target = if self.remote_url.trim().is_empty() { "<url>" } else { self.remote_url.trim() };
+            page = page.push(cli_caption(&app::line(&["set", "torq", "remote", "url", target])));
+            return page.push(widget::text::caption("Connect is a commit like any other. Review and commit it, then add the deploy key.")).into();
         }
         // Only the repository this machine is really connected to gets its key.
         let connected = status.lines().next().and_then(|l| l.strip_prefix("Remote: ")).and_then(|u| app::github_repo(u.trim()));
         if self.github.is_some() && self.gh_repo.is_some() && self.gh_repo == connected {
-            page = page.push(settings::section().title("One step left").add(settings::item::builder("Give the repository this machine's key").description("TorqOS Settings adds it for you: only this machine, and only this repository").control(widget::button::suggested("Finish").on_press(Message::GhFinish))));
+            page = page.push(settings::section().title("Deploy key").add(settings::item::builder("Add this machine's deploy key").description("TorqOS adds it: this machine, this repository only.").control(widget::button::suggested("Finish").on_press(Message::GhFinish))));
         }
-        page = page.push(settings::section().title("This machine's repository").add(settings::item_row(vec![widget::text::monotext(status.trim_end().to_string()).width(Length::Fill).into()])));
-        let mut key = settings::section().title("This machine's key");
-        key = key.add(settings::item::builder("Lets this machine, and only it, write to this one repository").control(widget::button::standard("Show key").on_press(Message::ShowKey)));
+        // The command's own lines, as it prints them, with the one time in them in local time (UTC stays in parentheses): never wrapped (a wrapped indent reads as prose).
+        let blob = widget::scrollable::horizontal(widget::text::monotext(remote_local(status)));
+        page = page.push(settings::section().title("Remote").add(settings::item_row(vec![blob.into()])));
+        page = page.push(widget::text::caption("Times are local; the command's own output is UTC, which is in parentheses."));
+        let mut key = settings::section().title("Deploy key");
+        key = key.add(settings::item::builder("Write access: this machine, this repository only.").control(widget::button::standard("Show public key").on_press(Message::ShowKey)));
+        key = key.add(settings::item_row(vec![cli_caption("request system remote key")]));
         match &self.machine_key {
             Some(Ok(text)) => {
                 let public = text.lines().next().unwrap_or_default().to_string();
                 let url = status.lines().next().and_then(|l| l.strip_prefix("Remote: ")).unwrap_or_default();
                 let mut buttons = widget::row::with_capacity(2).spacing(spacing.space_xs).push(widget::button::standard("Copy").on_press(Message::CopyKey(public.clone())));
                 if let Some((owner, repo)) = app::github_repo(url.trim()) {
-                    buttons = buttons.push(widget::button::standard("Add it on GitHub").on_press(Message::OpenUrl(format!("https://github.com/{owner}/{repo}/settings/keys/new"))));
+                    buttons = buttons.push(widget::button::standard("Add on GitHub").on_press(Message::OpenUrl(format!("https://github.com/{owner}/{repo}/settings/keys/new"))));
                 }
                 key = key.add(settings::item_row(vec![widget::text::monotext(public).width(Length::Fill).into()]));
-                key = key.add(settings::item::builder("Add it as a deploy key, with write access").control(buttons));
+                key = key.add(settings::item::builder("Add deploy key with write access").control(buttons));
             }
-            Some(Err(e)) => key = key.add(failed(e)),
+            Some(Err(e)) => key = key.add(failed(e, "request system remote key", Message::ShowKey)),
             None => {}
         }
         page.push(key).push(actions(app::BACKUP)).into()
@@ -1912,15 +2200,112 @@ impl Settings {
         page.into()
     }
 
+    /// The Agent page (ADR-051 2, ADR-055): what the agent is for this person, what answers (its engine), its
+    /// conversation; the agent's window and the proposals. What changes the system is a line of the
+    /// tree into the draft, committed as every change is.
+    fn agent_page(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let mut page = widget::column::with_capacity(6).spacing(spacing.space_m);
+        page = page.push(widget::text::caption(
+            "Agent: an unprivileged account that reads, explains and proposes. Every proposal waits for you. It changes nothing by itself.",
+        ));
+        let look = match &self.agent {
+            Loaded::Got(l) => l,
+            Loaded::Failed(why) => return failed(why, "show system agent", Message::Refresh),
+            Loaded::Waiting => return waiting(),
+        };
+        let s = &look.setup;
+        let account = match &s.agent {
+            Some(a) => a.clone(),
+            None => "None: the agent is not set up for you".to_string(),
+        };
+        let service = app::agent_service_line(s.agent.as_deref(), s.service, look.status.as_ref());
+        page = page.push(
+            settings::section()
+                .title("Account")
+                .add(settings::item::builder("Account").description(format!("{}'s agent, unprivileged; it sees only folders you share", s.me)).control(widget::text::body(account)))
+                .add(settings::item_row(vec![widget::column::with_capacity(2).push(widget::text::body("Service")).push(widget::text::caption(plain(&service))).width(Length::Fill).into()])),
+        );
+        // What answers: the provider and model (ADR-064), with where what it reads goes, and how its key is kept.
+        let (engine, how) = app::agent_engine(s.engine.as_ref());
+        // A long value goes on its own row: beside the label it squeezes the description into a column too narrow to read.
+        let long = engine.chars().count() > 20 || how.chars().count() > 60;
+        let answers = if long {
+            settings::section().title("Model").add(settings::item_row(vec![widget::column::with_capacity(3)
+                .push(widget::text::body("Model"))
+                .push(widget::text::caption(plain(&how)))
+                .push(widget::text::body(plain(&engine)))
+                .width(Length::Fill)
+                .into()]))
+        } else {
+            settings::section().title("Model").add(settings::item::builder("Model").description(plain(&how)).control(widget::text::body(plain(&engine))))
+        };
+        page = page.push(answers);
+        // What it keeps (ADR-060): its home, with what it holds of its limit, and how long a conversation is kept.
+        if s.agent.is_some() {
+            page = page.push(
+                settings::section().title("Storage").add(settings::item_row(vec![widget::column::with_capacity(2)
+                    .push(widget::text::body(plain(&format!("Home: {}", s.home.line()))))
+                    .push(widget::text::caption(plain(&torq::agent::setup::history_line(s.history_days))))
+                    .width(Length::Fill)
+                    .into()])),
+            );
+        }
+        // Instructions for your agent: the person's own standing text, in their own home (their agent cannot
+        // write it). Shown as it stood when the page was opened; edited in the desktop's text editor.
+        let (text, trouble) = app::agent_instructions(&s.instructions);
+        let shown = widget::text::body(plain(&text)).width(Length::Fill);
+        let shown = if trouble {
+            let theme = cosmic::theme::active();
+            shown.class(cosmic::theme::Text::Color(theme.cosmic().destructive_color().into()))
+        } else {
+            shown
+        };
+        page = page.push(
+            settings::section()
+                .title("Instructions")
+                .add(settings::item::builder("Standing instructions").description(plain(&format!("{} Below is the text as it was when this page was opened.", torq::agent::instructions::WHAT_FOR))).control(widget::button::standard("Edit…").on_press(Message::EditInstructions)))
+                .add(settings::item_row(vec![shown.into()])),
+        );
+        if let Some((kept, idle)) = app::agent_memory(look.status.as_ref(), s.agent.is_some() && s.service) {
+            let forget = widget::button::destructive("Forget…").on_press_maybe((self.busy.is_none() && idle).then_some(Message::Forget));
+            page = page.push(
+                settings::section().title("Conversation").add(
+                    settings::item::builder(kept)
+                        .description(plain(&format!("Kept in your agent's account, and continued after a stop or a restart. Forget deletes it, and your next question starts a new one: {}", app::AGENT_FORGET)))
+                        .control(forget),
+                ),
+            );
+        }
+        page = page.push(
+            settings::section()
+                .title("Actions")
+                .add(settings::item::builder("Agent window").description("Ask, watch, stop. Closing the window stops a running answer.").control(widget::button::standard("Open window").on_press(Message::OpenAgent)))
+                .add(settings::item::builder("Proposals").description("Each waiting change, with its diff.").control(widget::button::standard("Open proposals").on_press(Message::Approve)))
+                .add(
+                    settings::item::builder("Activity")
+                        .description("What it asked its model, what it read and which sites it asked for, by day and by conversation, from the record TorqOS keeps of it")
+                        .control(widget::button::standard("Open activity").on_press(Message::OpenActivity)),
+                ),
+        );
+        // Coding harnesses are not the internal agent (ADR-064): said plainly, with where they belong.
+        page = page.push(settings::section().title("Coding tools").add(settings::item_row(vec![widget::text::body(plain(app::AGENT_HARNESSES)).width(Length::Fill).into()])));
+        page = page.push(actions(app::AGENT_SETTINGS));
+        page.push(
+            settings::section().add(
+                settings::item::builder("Candidate")
+                    .description("Changes go into the candidate. Commit through the broker; each commit is in the ledger.")
+                    .control(widget::button::suggested("Review candidate").on_press(Message::Review)),
+            ),
+        )
+        .into()
+    }
+
     fn commands(&self) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
-        let prompt = match (self.typed_cf, self.edit.is_empty()) {
-            (false, _) => "torqcli>".to_string(),
-            (true, true) => "torqcli#".to_string(),
-            (true, false) => format!("[edit {}] torqcli#", self.edit.join(" ")),
-        };
+        let prompt = app::command_prompt(self.typed_cf, &self.edit);
         let mut page = widget::column::with_capacity(4).spacing(spacing.space_m);
-        page = page.push(widget::text::body("Anything torqcli can do. Choose what comes next, or type it."));
+        page = page.push(widget::text::caption("torqcli, in the window. Choose a completion, or type a line."));
         page = page.push(
             widget::row::with_capacity(3)
                 .push(widget::text::monotext(prompt))
@@ -1930,14 +2315,14 @@ impl Settings {
                 .align_y(Alignment::Center),
         );
         if !self.offers.is_empty() {
-            let mut list = settings::section().title("What may come next");
+            let mut list = settings::section().title("Completions");
             for c in self.offers.iter().take(LISTED) {
                 let row = settings::item_row(vec![
                     widget::text::monotext(c.word.clone()).width(Length::FillPortion(1)).into(),
                     widget::text::caption(c.help.clone()).width(Length::FillPortion(3)).into(),
                 ])
                 .spacing(spacing.space_s);
-                list = list.add(if c.is_placeholder() { Element::from(row) } else { widget::mouse_area(row).on_press(Message::Offer(c.word.clone())).into() });
+                list = list.add(if c.is_placeholder() { Element::from(row) } else { widget::button::custom(row).class(cosmic::theme::Button::Text).width(Length::Fill).on_press(Message::Offer(c.word.clone())).into() });
             }
             page = page.push(list);
         }
@@ -1951,6 +2336,21 @@ impl Settings {
         }
         page.into()
     }
+}
+
+/// What the Agent page shows: the person's setup, and their agent's status where it is set up.
+#[derive(Debug, Clone)]
+pub struct AgentLook {
+    setup: Setup,
+    status: Option<Result<Status, String>>,
+}
+
+/// The Agent page's look: its status asked only where its service runs already — opening the page never starts it.
+fn agent_look() -> Result<AgentLook, String> {
+    let setup = torq::agent::setup::setup().map_err(|e| app::said(&e))?;
+    let running = setup.agent.is_some() && setup.service && torq::agent::setup::service_running(&setup.me);
+    let status = running.then(|| Client::mine().and_then(|c| c.status()).map_err(|e| e.to_string()));
+    Ok(AgentLook { setup, status })
 }
 
 /// A diff, coloured and a card per file (a unified diff) or per place (`show | compare`).
@@ -2022,17 +2422,30 @@ fn diff_view(text: &str) -> Element<'static, Message> {
     column.into()
 }
 
+/// Whether a line was a commit (`commit`, with its options), not `commit check`.
+fn is_commit(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    words.next() == Some("commit") && words.next() != Some("check")
+}
+
 /// A page's buttons: each a torqcli command, run or finished on the Command Line.
 fn actions(list: &'static [Action]) -> Element<'static, Message> {
     let mut section = settings::section().title("Actions");
     for a in list {
         let (button, command) = match a.how {
             How::Run => (widget::button::standard("Run").on_press(Message::Act(At::Read, a.command.to_string())), a.command.to_string()),
-            how => (widget::button::standard("Open").on_press(Message::Fill(how, a.command.to_string())), format!("{}…", a.command.trim_end())),
+            How::Draft => (widget::button::standard("Run").on_press(Message::Act(At::Draft, a.command.to_string())), a.command.to_string()),
+            how => (widget::button::standard("Open").on_press(Message::Fill(how, a.command.to_string())), a.command.to_string()),
         };
-        section = section.add(settings::item::builder(a.label).description(command).control(button));
+        section = section.add(settings::item::builder(a.label).control(button));
+        section = section.add(settings::item_row(vec![cli_caption(&command)]));
     }
     section.into()
+}
+
+/// The line of torqcli an action runs, in the one caption every page uses for it.
+fn cli_caption(command: &str) -> Element<'static, Message> {
+    widget::text::monotext(format!("torqcli: {command}")).into()
 }
 
 fn attention<'a>(text: String, button: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -2047,14 +2460,15 @@ fn change(r: &Row) -> Element<'_, Message> {
         "⚠" => ("dialog-warning-symbolic", Colour::Warn),
         "↶" => ("edit-undo-symbolic", Colour::Plain),
         "↺" => ("view-refresh-symbolic", Colour::Plain),
+        "⚿" => ("dialog-password-symbolic", Colour::Plain),
         _ => ("media-record-symbolic", Colour::Plain),
     };
     let mut detail = r.time.clone();
     if !r.who.is_empty() {
         detail.push_str(&format!(" · {}", r.who));
     }
-    if r.tainted {
-        detail.push_str(" · ⚠ tainted: made after reading untrusted content");
+    if let Some(origin) = r.origin {
+        detail.push_str(&format!(" · ⚠ {origin}"));
     }
     let row = settings::item_row(vec![
         colour.icon(name, 16),
@@ -2064,7 +2478,7 @@ fn change(r: &Row) -> Element<'_, Message> {
     ])
     .spacing(cosmic::theme::spacing().space_s)
     .align_y(Alignment::Center);
-    widget::mouse_area(row).on_press(Message::OpenChange(r.seq)).into()
+    widget::button::custom(row).class(cosmic::theme::Button::Text).width(Length::Fill).on_press(Message::OpenChange(r.seq)).into()
 }
 
 /// How a mark is coloured: the theme's own success, warning and destructive colours.
@@ -2111,20 +2525,51 @@ fn note(text: &str, is_failure: bool) -> Element<'static, Message> {
     let name = if is_failure { "dialog-error-symbolic" } else { "emblem-ok-symbolic" };
     widget::row::with_capacity(2)
         .push(colour.icon(name, 16))
-        .push(widget::text::body(text.to_string()).width(Length::Fill))
+        .push(widget::text::body(plain(text)).width(Length::Fill))
         .spacing(spacing.space_xs)
         .into()
 }
 
-fn waiting() -> Element<'static, Message> {
-    widget::text::body("Asking…").into()
+/// Text torqcli wrote for a terminal: its backticks mark code there, and a window draws no such mark.
+fn plain(text: &str) -> String {
+    text.replace('`', "")
 }
 
-fn failed(why: &str) -> Element<'_, Message> {
-    widget::column::with_capacity(2)
-        .push(widget::text::title4("That did not work"))
-        .push(widget::text::body(why))
+/// `show system remote`, with its `Last push` time in local time (and the command's own UTC time beside it).
+fn remote_local(status: &str) -> String {
+    let clock = torq::history::Clock::system();
+    status
+        .lines()
+        .map(|l| {
+            let Some(rest) = l.strip_prefix("  Last push: ") else { return l.to_string() };
+            match rest.split_once(", ") {
+                Some((ts, tail)) if ts.ends_with('Z') && ts.contains('T') => {
+                    format!("  Last push: {} local ({ts}), {tail}", torq::history::local_stamp(ts, &clock))
+                }
+                _ => l.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn waiting() -> Element<'static, Message> {
+    widget::row::with_capacity(2)
         .spacing(cosmic::theme::spacing().space_xs)
+        .align_y(Alignment::Center)
+        .push(icon::from_name("content-loading-symbolic").icon())
+        .push(widget::text::body("Asking…"))
+        .into()
+}
+
+/// A command that failed: the line, what it said, and the way to run it again.
+fn failed(why: &str, command: &str, retry: Message) -> Element<'static, Message> {
+    widget::column::with_capacity(3)
+        .spacing(cosmic::theme::spacing().space_xs)
+        .push(widget::text::title4(format!("Could not run {command}")))
+        .push(widget::text::monotext(format!("torqcli: {command}")))
+        .push(widget::text::body(plain(why)))
+        .push(widget::button::standard("Retry").on_press(retry))
         .into()
 }
 

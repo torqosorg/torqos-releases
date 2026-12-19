@@ -109,7 +109,9 @@ them, with the setting's own rules (below). `?` offers only what can be set: not
 nor read-only settings, nor what the fence keeps out. Where a value is a file, `?` and Tab offer the
 configuration's Nix files (`file show|edit|delete <nix-file>`); `save` and `load` take any `<file>`.
 
-**Pipes**: `| compare`, and one `| display`: `set` (a configuration as `set` commands), `detail` (what
+**Pipes**: `| compare`, and one `| display`: `set` (a configuration as `set` commands), `defaults` (what the
+settings of a place are when nothing sets them: NixOS's own defaults, plain values only; a place is asked for,
+not the whole configuration; `(set)` marks one the configuration sets), `detail` (what
 is behind a view: the config repo files and commit of a configuration, the commit ids of `show system
 commit`, the broker's commits and store paths in `show system alarms`), `diff` (a comparison as the
 raw diff of the files: for the candidate exactly what `commit` proposes; between two commits, the
@@ -215,6 +217,7 @@ setting); the old names still work for setting them, and the tree shows the NixO
 | `time timeZone` | `system time-zone` | `system/host.json` |
 | `environment systemPackages` | `system packages` | `system/packages.json` |
 | `users users <name> packages` | `users <name> packages` | `users/<name>/packages.json` (user tier) |
+| `users users <name> agent project <project> folder` · `… harness` | `users <name> agent project <project> …` | `users/<name>/projects.json`, under `<project>.folder` and `<project>.harness` (user tier, the person's alone; ADR-062) |
 | `torq services enabled` | `services` (the old list) | `services.json` |
 
 Software is set and shown at NixOS's own places, with TorqOS's unfree checks and messages; a person
@@ -273,7 +276,8 @@ commit would:
   interfaces eth0 ipv4 addresses 1 address 10.0.0.1`, `… addresses 1 prefixLength 24`; `… addresses 2
   address …` adds another. One past the end is refused, saying how many there are; `?` offers the
   numbers there are and the next. `show` and `| compare` say `addresses 1 { … }`; `delete … addresses
-  1` removes it, the ones after it renumbering. In the files they are a JSON list, as NixOS reads it.
+  1` removes it, the ones after it renumbering, and says so ("entry 2 is now 1"). In the files they are
+  a JSON list, as NixOS reads it.
 - **Package names** are checked and offered as they are set, in TorqOS's software lists and in any
   NixOS setting that takes a package: the schema carries this machine's nixpkgs names (only the
   names: nothing is evaluated). A name it does not have is refused with the closest ("'btopp' is not
@@ -291,6 +295,7 @@ settings (more are added one schema entry at a time):
 | `system packages <name>` (now `environment systemPackages`) | `system/packages.json` | system |
 | `system host-name <name>` · `system time-zone <tz>` | `system/host.json` (done: `modules/host.nix`) | system |
 | `users <name> packages <pkg>` (now `users users <name> packages`) | `users/<name>/packages.json` | user |
+| `users <name> agent project <project> folder <path>` · `… harness <harness>` (ADR-062 1: the folders a person gives their agent; a list inside the person's entry, its leaves in the person's one file under `<project>.<setting>`; the broker checks each folder is inside their home, not the home itself or a hidden folder of it, nor inside another project; only the person changes it, an administrator included, no agent proposes it, and a change of it builds nothing) | `users/<name>/projects.json` | user |
 
 Validation (enforced by the NixOS modules' types, the authority — the shell's schema only gives early
 errors and help): host names are RFC 1123 labels of at most 63 characters; time zones must exist in
@@ -454,8 +459,8 @@ alice@torq# commit
   proposes the candidate with its base, and has the broker `schedule` it; the candidate is the
   proposal then, and is discarded. The broker (broker/src/at.rs):
   - is asked over the socket exactly as `apply` is (`schedule` is gated as `apply`: a person's own
-    folder theirs, anything else an administrator's with their password), and refuses a tainted
-    proposal, one without a base, one already applied, or — its base no longer HEAD — one that would now
+    folder theirs, anything else an administrator's with their password), and refuses a proposal
+    marked `tainted` in the ledger (every one of an agent's is: it is applied by a person who is there), one without a base, one already applied, or — its base no longer HEAD — one that would now
     do something different from what was shown (ADR-053: re-checked on the current head; its entry then
     says `rechecked_on`);
   - arms a transient timer of its own (`commitAt` in broker.json: `systemd-run … --unit=torq-commit-at-<id>
@@ -517,12 +522,13 @@ process) and returns to the prompt. Scripts (`-c`, piped input) still stop at th
 | `show system rollback <n> [compare <m>]` | commit <n>'s configuration, or what going from <n> to <m> changes (<n> is the base, as on a network device) |
 | `show system alarms` | is this machine exactly as its history says? (and any pending confirmed commit) |
 | `show system ledger [<count>]` | every change as the ledger has it (`#85`, who made it), refused and failed ones too |
-| `show version` | what this machine runs: TorqOS (and where it comes from, from the lock), NixOS, the kernel, torqcli |
+| `show version` | what this machine runs: TorqOS (the running number, from os-release, and where it comes from, from the lock), NixOS, the kernel, torqcli |
 | `show system uptime` | how long the machine has run, its load, and its last change |
 | `show interfaces [<interface>]` | each network interface's (or one's) state, addresses and hardware address; `?` offers the machine's |
 | `show system storage` | each disk's size and use, and the system versions kept |
 | `show packages <words>` | search this machine's nixpkgs: each package as it is typed (`htop`, `python3Packages.rich`), its version and description, closest first (the name itself, a set's package of that name, names beginning with the words, names holding them, then descriptions); `*` marks what the configuration installs |
 | `set torq unfree packages [ <name> … ]` · `set torq unfree all true` | (configuration mode) allow unfree software (Postman, VS Code, …): by name, or all of it; refused otherwise, saying so (modules/unfree.nix) |
+| `set torq agent provider <anthropic\|openai\|openrouter\|custom\|local>` · `set torq agent model <name>` · `set torq agent endpoint https://…` | (configuration mode) the model's service this machine's agent asks (ADR-064), and its model; `endpoint` for `custom` only. Refused, saying what to set, without a model (but for `local`), `local` without `torq agent local model`, or `custom` without an endpoint. The person's API key is a TorqOS secret (`request system secret set <provider> user <you>`, `allow <provider> model <provider> user <you>`). `delete torq agent provider`: no agent to ask |
 | `show services` | the services the configuration turns on (NixOS's `services <name> enable` and `virtualisation <name> enable`, and the old list), SSH with how it is protected |
 | `request system password [<user>]` | change a person's password (kept in /var/lib/torq/secrets, never in the configuration) |
 | `request system update [all] [\| display detail]` | load the newest TorqOS (and its nixpkgs) into the candidate; in operational mode at a terminal, with the software the candidate's only change, `Install it now? [y/N]` — yes commits it (one check; the password a system change asks), no leaves it for `configure; commit`. Other uncommitted changes in the candidate, configuration mode (`run request …`), a `-c` script or input that is not a terminal: loaded only, never committed by surprise, never a question a script could hang on. `torqcli request system update` as one command, its input and output a terminal (run from a bash script at one, too), does ask; `-c` never asks, nor does input that is not a terminal (`</dev/null`) |
@@ -533,9 +539,20 @@ process) and returns to the prompt. Scripts (`-c`, piped input) still stop at th
 | `request system repair` | return a machine changed outside TorqOS to its last commit (asks first) |
 | `clear system commit` | cancel the commit scheduled with `commit at` (asks first; yours, or an administrator's with their password) |
 | `request system revert <change>` | undo one change, `#85` or `85` (a new change that reverses it; asks unless it only touches your own settings) |
+| `request system decline <proposal>` | turn a waiting proposal down (ADR-051, amended): shows it and asks; it is never applied after, by any path, and a commit scheduled for it is cancelled. Yours to decline without a password if it is wholly in your own folder or your agent proposed it; anyone else's needs an administrator's password; an agent cannot decline |
 | `configure` / `config` | enter configuration mode |
 | `configure exclusive` | enter it with the shared candidate held by this session alone, until it leaves: your other sessions read it, cannot change or commit it, and are told which session holds it |
 | `help [<command> \| <words>]` | (both modes) the commands; one command; or a search of commands and settings |
+
+Beside the shell, each its own entry before the grammar (as `torq agent run` and `torq break-glass` are):
+
+| Command | Does |
+|---|---|
+| `torq ask "<question>"` | ask your own agent (`torq-agent@<you>.service`, ADR-051 3 and 4; since ADR-064 TorqOS's own, asking the model `torq agent provider` and `model` name): the answer on standard output as it comes, what it did on the way on standard error ("agent: ran a command"), `Proposed #<n>` for each change it proposes, with the command to apply it (`request system apply <n>`) — shown only once the ledger has that number as a waiting proposal of your own agent's (the number is the agent's word; another's, or none, is said as that). Your instructions for your agent (`torq agent instructions`) go with the question. Ctrl-C stops it, as does closing the terminal, and the next question continues the conversation; `torq ask --forget` (or, in torqcli, `request system agent forget`) deletes the conversation, so the next question starts a new one. No API key, or no model chosen, it says so and what to do. When the agent asks to read or edit a file of yours it shows the file, why, and every line it would change, and asks `Allow? [y/N]`; with no terminal the answer is no. In TorqOS's login shell, `ask <question>` is `torq ask <question>`; `torq ask` with no words reads the question as one line from standard input, so it needs no quoting. A person with no agent account, or on a machine with no provider chosen, is told so |
+| `torq agent run [--share <folder>] [--] [<command> …]` | a program run as your own agent account (ADR-041 5), in its sandbox: every home hidden but the folder shared, which must be yours, inside your home, not the home itself and not a hidden folder of it (`~/.ssh`, `~/.config`, or anything inside one: keys and settings live there). The first time a folder is shared it says so, with how to take that back. An administrator's command: someone who is not one is told so in one sentence. No command: a shell |
+| `torq agent instructions` | your standing instructions for your agent: where the file is (`~/.config/torq/agent-instructions.md`), what it is for, and its text. Whatever you write there your agent is always told ("Always answer in German", "I am new to Linux: explain commands"): with `torq ask`, in its window and applet. At most 16 KiB of plain text; a file that is longer, not text, or a link is not used, and you are told so. Your agent cannot change it |
+| `torq agent instructions edit` | open that file in your editor (`$VISUAL`, `$EDITOR`, else nano, else vi), making it first. At a terminal |
+| `torq agent instructions clear` | remove it: your agent is told nothing of it from your next question on |
 
 (`save` / `load`: built, S5; `configure exclusive` and `commit at`: built, above.)
 
@@ -578,7 +595,7 @@ the running machine (/proc, `ip -j addr`, `df`, the system profiles, /etc/passwd
   shell reads it instantly for parsing, `?` and Tab. Closed sets carry their values (time zones from
   tzdata's index, the old list's service names, the machine's users); open ones a type (`package`,
   `host-name`). NixOS's settings are described in `/etc/torq/nixos-schema.json`
-  (modules/nixos-schema.nix): each setting's type, values and range (read-only settings left out),
+  (modules/nixos-schema.nix): each setting's type, values and range (read-only settings left out), its default where that is a plain value (bool, number, text, a list of those: `set` says which default it replaces, `| display defaults` lists them),
   the sections that take any key and their values' type, and this machine's nixpkgs package names. `tests/tree.nix` keeps it consistent: parents exist, files and keys fit the kind,
   `users <name> …` is user tier and nothing else is, and its user-tier files are exactly the
   allowed user leaves. Syntax is checked as you type; meaning (does the package exist, is it free)
@@ -634,8 +651,11 @@ The broker stays small; its additions for this model:
   waiting is not an error (a confirmed commit's timer still fires). It is its own pending operation
   (`op: expire`): an interrupted one is finished by the next operation, not undone. The boot-time
   unit `torq-confirm-boot` (`Type=exec`: boot does not wait for it) runs `expire-confirm
-  --reboot`, which acts only if the boot ID differs from the recorded one (a switch that first adds
-  the unit starts it too).
+  --reboot`, which rolls back only if the boot ID differs from the recorded one (a switch that first adds
+  the unit starts it too). Like every operation that changes the machine, `expire-confirm` reconciles
+  first: at boot that mends an apply or revert a power cut interrupted, with nobody there (reset to the
+  last ledgered commit, rebuilt, ledgered `interrupted` with `reconciled_by: broker`;
+  `tests/nix-cache.nix`).
 - While a confirmed commit is pending, `apply`, `revert` and `repair` are refused (reconciling is
   not).
 - The pending confirmation is derived from the ledger, never from a separate state file;
@@ -736,7 +756,8 @@ and never with NO_COLOR, TERM=dumb, or when the output is not a terminal. There 
   in the columns. A column empty in every row takes no room.
 - **The ledger is one line per entry**, its text cut to the window (`…`) and never wrapped, so a
   reason cannot draw what looks like another entry; who made each change is a column of its own,
-  never cut (`⚠ tainted` included). `show system commit` shows each subject whole.
+  never cut (with its mark where the ledger has one: `⚠ proposed by an agent`, or `⚠ made from untrusted
+  text`). `show system commit` shows each subject whole.
 - **Taller than the window:** the pager (above); `| no-more` skips it.
 - **Data is never wrapped or cut:** a configuration, `show | compare`, a diff, `| display set`;
   the terminal wraps a long line itself.

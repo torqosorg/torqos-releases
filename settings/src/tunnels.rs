@@ -16,9 +16,14 @@ use cosmic::prelude::*;
 use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::widget::{self, icon};
 use std::time::Duration;
+use torq::agent::handoff::{self, About};
 use torq::tunnels::{self, State};
 
 fn main() -> cosmic::iced::Result {
+    // Through the wrapper the panel starts it by (`torq-applet-run`): it ends with it, and not on its own if the wrapper is gone.
+    if !torq::app::with_wrapper() {
+        return Ok(());
+    }
     cosmic::applet::run::<Applet>(())
 }
 
@@ -63,6 +68,8 @@ enum Message {
     Save,
     Cancel,
     Edit,
+    /// Its name, where it goes and its state line: the handoff is built when pressed, not at every frame.
+    AskAgent(String, String, String),
     PopupClosed(Id),
     Surface(cosmic::surface::Action<Message>),
 }
@@ -135,49 +142,49 @@ impl Applet {
         let mut col = widget::column::with_capacity(8).spacing(spacing.space_s).padding(spacing.space_s).width(Length::Fixed(360.0));
         col = col.push(widget::text::heading("SSH tunnels"));
         match &self.tunnels {
-            Err(e) => col = col.push(widget::text::body(format!("The tunnels file is not right: {e}")).width(Length::Fill)),
+            Err(e) => col = col.push(widget::text::body(format!("Tunnels file invalid: {e}")).width(Length::Fill)),
             Ok(file) if file.tunnels.is_empty() && file.wrong.is_empty() && self.adding.is_none() => {
                 col = col.push(widget::text::body("No tunnels yet. Add one, or edit the file.").width(Length::Fill));
             }
             Ok(file) => {
                 // What is wrong in the file first: the rest still works.
                 for (n, why) in &file.wrong {
-                    col = col.push(widget::text::body(format!("{n}: not right, so not started. {why}")).width(Length::Fill));
+                    col = col.push(widget::text::body(format!("{n}: invalid, not started. {why}")).width(Length::Fill));
                 }
                 for c in &file.clashes {
                     col = col.push(widget::text::caption(format!("Only one can be up at a time: {c}.")).width(Length::Fill));
                 }
                 for (t, (state, login)) in file.tunnels.iter().zip(self.states.iter()) {
-                    let line = match state {
-                        State::Off => t.describe(),
-                        State::Connecting => format!("Connecting to {}…", t.destination),
-                        State::Up => format!("Up · {}", t.forwards.iter().map(|f| f.describe()).collect::<Vec<_>>().join(", ")),
-                        State::Retrying(why) => why.clone(),
-                        State::Failed(why) => format!("Stopped: {why}"),
-                    };
+                    let line = torq::app::tunnel_line(t, state);
                     let name = t.name.clone();
                     let head = widget::row::with_capacity(2)
                         .align_y(Alignment::Center)
                         .push(widget::text::body(t.name.clone()).width(Length::Fill))
                         .push(widget::toggler(state.on()).on_toggle(move |on| Message::Switch(name.clone(), on)));
                     let name = t.name.clone();
-                    let row = widget::column::with_capacity(3)
+                    // One that will not come up: the agent can look at it with the person (its name, where it
+                    // goes and its last word attached; ADR-051 4).
+                    let ask = torq::app::tunnel_askable(state).then(|| Message::AskAgent(t.name.clone(), t.destination.clone(), line.clone()));
+                    let mut row = widget::column::with_capacity(4)
                         .spacing(spacing.space_xxs)
                         .push(head)
                         .push(widget::text::caption(line).width(Length::Fill))
                         .push(widget::checkbox(*login).label("Start at login").on_toggle(move |on| Message::AtLogin(name.clone(), on)));
+                    if let Some(m) = ask {
+                        row = row.push(widget::button::text("Ask the agent").on_press(m));
+                    }
                     col = col.push(row);
                 }
             }
         }
         if let Some(f) = &self.adding {
             col = col.push(widget::divider::horizontal::default());
-            col = col.push(widget::text::body("A new tunnel"));
+            col = col.push(widget::text::body("New tunnel"));
             col = col.push(widget::text_input("Name (lower-case, such as work)", &f.name).on_input(Message::Name));
             col = col.push(widget::text_input("Destination: user@host, or a Host of your ssh config", &f.destination).on_input(Message::Destination));
             col = col.push(widget::text_input("SOCKS port here (such as 1080), optional", &f.socks).on_input(Message::Socks));
             col = col.push(widget::text_input("Or a forward: <port> <host>:<port>, optional", &f.local).on_input(Message::Local).on_submit(|_| Message::Save));
-            col = col.push(widget::text::caption("The host's key must already be known: run `ssh <destination>` once in a terminal.").width(Length::Fill));
+            col = col.push(widget::text::caption("The host's key must already be known: run ssh <destination> once in a terminal.").width(Length::Fill));
             col = col.push(
                 widget::row::with_capacity(2)
                     .spacing(spacing.space_xs)
@@ -276,7 +283,7 @@ impl cosmic::Application for Applet {
                 if let Some(f) = &self.adding {
                     let forwards = Self::forwards(f);
                     if forwards.is_empty() {
-                        self.error = Some("Give it a SOCKS port or a forward.".into());
+                        self.error = Some("Set a SOCKS port or a forward.".into());
                         return Task::none();
                     }
                     match tunnels::add_to_file(f.name.trim(), f.destination.trim(), &forwards) {
@@ -294,14 +301,26 @@ impl cosmic::Application for Applet {
                 self.error = None;
             }
             Message::Edit => match tunnels::ensure_file() {
-                // COSMIC's own editor; whatever opens text files, where it is not there.
+                // COSMIC's own editor; whatever opens text files, where it is not there; neither, said.
                 Ok(path) => {
-                    if std::process::Command::new("cosmic-edit").arg(&path).spawn().is_err() {
-                        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-                    }
+                    self.error = None;
+                    return act(move || {
+                        use anyhow::Context;
+                        let mut editor = std::process::Command::new("cosmic-edit")
+                            .arg(&path)
+                            .spawn()
+                            .or_else(|_| std::process::Command::new("xdg-open").arg(&path).spawn())
+                            .with_context(|| format!("neither cosmic-edit nor xdg-open could be started to open {}", path.display()))?;
+                        // Reaped when it ends, on a thread of its own, so it is left no zombie (step 5's second
+                        // review). How the editor ends is the editor's to say: nothing here waits for it.
+                        std::thread::spawn(move || editor.wait());
+                        Ok(())
+                    });
                 }
                 Err(e) => self.error = Some(format!("{e:#}")),
             },
+            // Off the panel's thread (step 5's second review): systemd-run is waited for, bounded.
+            Message::AskAgent(name, destination, state) => return act(move || handoff::open_window(&About::Tunnel { name: &name, destination: &destination, state: &state }.handoff(), None)),
             Message::PopupClosed(id) => {
                 if self.popup == Some(id) {
                     self.popup = None;

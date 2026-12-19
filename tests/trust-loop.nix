@@ -121,9 +121,10 @@ pkgs.testers.runNixOSTest {
         machine.succeed("GIT_DIR=/nonexistent torq-broker status")
 
     with subtest("agent cannot touch policy"):
-        # With its base, so it is refused for what it touches, not for leaving the base out.
+        # With its base, and as an agent this machine has (dev's, the owner's: ADR-051 3), so it is
+        # refused for what it touches, not for leaving either out.
         head = machine.succeed(f"git -C {repo} rev-parse HEAD").strip()
-        out = machine.fail(f"torq-broker propose --actor agent --base {head} "
+        out = machine.fail(f"torq-broker propose --actor agent --agent torq-agent-dev --base {head} "
                            "--diff /etc/torq-test/policy.diff --reason 'loosen permissions' 2>&1")
         assert "forbidden" in out, out
 
@@ -223,7 +224,7 @@ pkgs.testers.runNixOSTest {
         # (Copied out as a file: at 4.8 MB, read through the shell's output it once came back cut.)
         # (The file itself, not /etc's link to it: the copy keeps a link as a link.)
         real = machine.succeed("readlink -f /etc/torq/nixos-schema.json").strip()
-        machine.copy_from_vm(real, "")
+        machine.copy_from_machine(real, "")
         with open(os.path.join(machine.out_dir, os.path.basename(real))) as f:
             schema = json.load(f)
         # (Settings have a type; a section that takes any key of its own says what each key takes.)

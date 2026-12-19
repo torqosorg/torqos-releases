@@ -12,7 +12,7 @@
 
 pub mod app;
 pub mod tunnels;
-mod agent;
+pub mod agent;
 mod at;
 mod facts;
 mod grammar;
@@ -21,8 +21,10 @@ mod vocabulary;
 pub mod history;
 mod tree;
 mod candidate;
+mod checktree;
 pub mod session;
 pub mod desktop;
+pub mod cosmic_defaults;
 pub mod secrets;
 mod shell;
 pub mod complete;
@@ -77,7 +79,7 @@ fn retired(args: &[String]) -> Option<String> {
         ["pkg", "add", ..] => "configure; set users <you> packages <name>; commit   (--system: set system packages <name>)",
         ["pkg", "remove", ..] => "configure; delete users <you> packages <name>; commit",
         ["pkg", "list", ..] => "show configuration users <you> packages   (and: show configuration system packages)",
-        ["pkg", "search", ..] => "show packages available <term>",
+        ["pkg", "search", ..] => "show packages <words>",
         ["pkg", ..] => "configure; set users <you> packages <name>; commit",
         ["service", "list", ..] => "show services",
         ["service", "enable", ..] => "configure; set services <name>; commit",
@@ -116,16 +118,23 @@ pub fn main() {
     std::process::exit(shell::main(&args[1..]));
 }
 
+/// Who runs this: the name of the uid the kernel gives the process, from /etc/passwd (TorqOS declares every
+/// account there) — not `id`, found on PATH.
 fn me() -> Result<String> {
-    let out = Command::new("id").arg("-un").output().context("running id -un")?;
-    let user = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() || user.is_empty() {
-        bail!("cannot tell who you are (id -un failed)");
-    }
-    Ok(user)
+    let uid = rustix::process::getuid().as_raw();
+    let passwd = fs::read_to_string("/etc/passwd").context("reading /etc/passwd")?;
+    name_of(&passwd, uid).with_context(|| format!("cannot tell who you are: uid {uid} is not in /etc/passwd"))
 }
 
-/// Search this machine's nixpkgs (`show packages available`): what matches, as (name, version,
+/// The name of `uid` in a passwd file's text.
+pub(crate) fn name_of(passwd: &str, uid: u32) -> Option<String> {
+    passwd.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() > 2 && f[2].parse() == Ok(uid)).then(|| f[0].to_string())
+    })
+}
+
+/// Search this machine's nixpkgs (`show packages <words>`): what matches, as (name, version,
 /// description), sorted by name. Nix's own progress goes to the log (`log`), never the screen.
 fn search(repo: &Path, terms: &[String], log: &Path) -> Result<Vec<(String, String, String)>> {
     let out = Command::new("nix")
@@ -394,6 +403,37 @@ fn a_kept_result_is_named_by_what_read_it() {
     assert_eq!(ssh_form(), ssh_form());
 }
 
+/// The commit's check failed. Said to a person as what is wrong and what to do (`explain_check_error`),
+/// whatever it failed for; the broker's checker says only what is wrong, and only where the failure is
+/// the configuration's (checktree.rs).
+#[derive(Debug)]
+pub(crate) struct NotValid {
+    /// Nix's own reason, as one line.
+    pub(crate) why: String,
+    /// Set where Nix plainly failed for something other than the configuration (`nixerr::outside`): what
+    /// it was. The checker gives no verdict then.
+    pub(crate) outside: Option<&'static str>,
+}
+
+impl std::fmt::Display for NotValid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Nix failed for something other than the configuration: no word about the change, which may be fine.
+        // (A person who is no administrator is refused at Nix's daemon: KNOWN-GAPS, "a person who is no
+        // administrator cannot commit". Until that is closed, the words say so.)
+        match self.outside {
+            None => f.write_str(&pkg::explain_check_error(&self.why)),
+            Some(what) if what == crate::nixerr::NO_DAEMON => write!(
+                f,
+                "Not checked, so not committed: {what} ({}). Your change is kept. On this release Nix admits administrators only: if you are not one, ask an administrator to commit it.",
+                self.why
+            ),
+            Some(what) => write!(f, "Not checked, so not committed: {what} ({}). Your change is kept.", self.why),
+        }
+    }
+}
+
+impl std::error::Error for NotValid {}
+
 /// One `nix eval` of the configuration in `copy`: always `torq`, the one the broker builds (never the
 /// host name), which the config repo must have; `what` is a Nix expression of its `config` (`c`) and
 /// `ssh` (SSH_NIX). Its JSON, and Nix's standard error (its warnings). Nix's output goes to the log,
@@ -413,7 +453,8 @@ fn eval_config(copy: &Path, what: &str, log: &Path, live: bool, check: bool) -> 
         // The whole of nix's explanation is in the log; the screen gets one clear sentence.
         let why = history::one_line(&last_error(&out.stderr), 300);
         if check {
-            bail!("{}", pkg::explain_check_error(&why));
+            let outside = nixerr::outside(out.status.code(), &String::from_utf8_lossy(&out.stderr));
+            return Err(NotValid { why, outside }.into());
         }
         bail!("cannot read the SSH settings: {why}");
     }

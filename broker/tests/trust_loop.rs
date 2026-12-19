@@ -25,7 +25,8 @@ fn config_dir() -> (tempfile::TempDir, std::path::PathBuf) {
 fn setup(rebuild: &str) -> (tempfile::TempDir, Broker) {
     let (dir, repo) = config_dir();
     // The agent may propose casey's packages (ADR-041: the owner's, by default), nothing else.
-    let b = Broker::new(&repo, dir.path().join("state"), rebuild).with_agent_limits(&torq_broker::agent::Limits { users: vec!["casey".into()], settings: vec![] });
+    let casey = [("torq-agent-casey".to_string(), "casey".to_string())].into_iter().collect();
+    let b = Broker::new(&repo, dir.path().join("state"), rebuild).with_agent_limits(&torq_broker::agent::Limits { agents: casey, settings: vec![] }).as_agent(Some("torq-agent-casey"));
     b.init().unwrap();
     (dir, b)
 }
@@ -1348,7 +1349,7 @@ fn an_agents_rechecked_proposal_is_judged_by_its_list_on_the_new_head() {
     let o = b.propose(&write_diff(dir.path(), "nl.diff", NIGHT_LIGHT), "night", Actor::User, false).unwrap();
     b.apply(o.body.seq, "casey", false).unwrap();
     // The owner narrowed the agent's list meanwhile.
-    let narrowed = Broker::new(b.repo.root(), dir.path().join("state"), "true").with_agent_limits(&torq_broker::agent::Limits { users: vec![], settings: vec![] });
+    let narrowed = Broker::new(b.repo.root(), dir.path().join("state"), "true").with_agent_limits(&torq_broker::agent::Limits { agents: Default::default(), settings: vec![] });
     let err = format!("{:#}", narrowed.apply(p.body.seq, "casey", true).unwrap_err());
     assert!(err.contains("the agent's limits no longer allow this"), "{err}");
     assert!(!b.repo.root().join("users/casey/packages.json").exists());
@@ -1996,6 +1997,8 @@ fn nothing_builds_on_an_unledgered_commit() {
         b.propose(&t, "on it", Actor::User, false).unwrap_err(),
         b.apply(pending.body.seq, "casey", false).unwrap_err(),
         b.revert(applied.body.seq, "casey").unwrap_err(),
+        // Nor a decline (step 5's second review): the record is put right first, as for every other act.
+        torq_broker::at::Scheduler::new(&b, "true", "true").decline(pending.body.seq, "casey").unwrap_err(),
     ] {
         let err = format!("{err:#}");
         assert!(err.contains("not the last ledgered commit") && err.contains("reset --hard"), "{err}");
@@ -2301,7 +2304,8 @@ fn the_agent_proposes_only_what_its_list_allows_and_a_refusal_is_ledgered() {
     assert_eq!(b.propose_on(Some(&head), &d, "a person's", Actor::User, false).unwrap().body.kind, "proposal");
     // Listed by the owner: services.openssh, and nothing beside it.
     let (dir, b) = setup("true");
-    let b = b.with_agent_limits(&torq_broker::agent::Limits { users: vec![], settings: vec!["services.openssh".into()] });
+    let casey = [("torq-agent-casey".to_string(), "casey".to_string())].into_iter().collect();
+    let b = b.with_agent_limits(&torq_broker::agent::Limits { agents: casey, settings: vec!["services.openssh".into()] });
     let head = b.repo.head().unwrap();
     let ok = write_diff(dir.path(), "ok.diff", "--- /dev/null\n+++ b/nixos/services.json\n@@ -0,0 +1 @@\n+{\"openssh\": {\"enable\": true}}\n");
     assert_eq!(b.propose_on(Some(&head), &ok, "ssh", Actor::Agent, false).unwrap().body.kind, "proposal");
@@ -2371,6 +2375,62 @@ fn the_agents_list_is_checked_again_at_apply() {
     let narrowed = b.with_agent_limits(&torq_broker::agent::Limits::default());
     let err = format!("{:#}", narrowed.apply(p.body.seq, "casey", true).unwrap_err());
     assert!(err.contains("no longer allow"), "{err}");
+}
+
+/// ADR-051 3, at apply: a person's plain apply judges an agent's proposal by the map as it is then —
+/// an agent no longer mapped, or mapped to another person, is refused; as mapped, applied.
+#[test]
+fn an_agents_proposal_is_judged_at_apply_by_the_map_as_it_is_then() {
+    let (dir, b) = setup("true");
+    let head = b.repo.head().unwrap();
+    let ok = write_diff(dir.path(), "ok.diff", "--- /dev/null\n+++ b/users/casey/packages.json\n@@ -0,0 +1 @@\n+[\"htop\"]\n");
+    let p = b.propose_on(Some(&head), &ok, "htop", Actor::Agent, false).unwrap();
+    let limits = |a: &str, p: &str| torq_broker::agent::Limits { agents: [(a.to_string(), p.to_string())].into_iter().collect(), settings: vec![] };
+    let gone = b.with_agent_limits(&limits("torq-agent-sam", "sam"));
+    let err = format!("{:#}", gone.apply(p.body.seq, "casey", true).unwrap_err());
+    assert!(err.contains("no longer allow") && err.contains("not an agent this machine names"), "{err}");
+    let remapped = gone.with_agent_limits(&limits("torq-agent-casey", "sam"));
+    let err = format!("{:#}", remapped.apply(p.body.seq, "casey", true).unwrap_err());
+    assert!(err.contains("no longer allow") && err.contains("only for sam"), "{err}");
+    let mapped = remapped.with_agent_limits(&limits("torq-agent-casey", "casey"));
+    assert_eq!(mapped.apply(p.body.seq, "casey", true).unwrap().body.kind, "applied");
+}
+
+/// ADR-051 3: proposals waiting and refusals ledgered are counted for each agent: one person's agent
+/// at its limit leaves another's as it was.
+#[test]
+fn the_agents_limits_are_each_their_own() {
+    let (dir, b) = setup("true");
+    let two = torq_broker::agent::Limits { agents: [("torq-agent-casey".to_string(), "casey".to_string()), ("torq-agent-sam".to_string(), "sam".to_string())].into_iter().collect(), settings: vec![] };
+    let b = b.with_agent_limits(&two);
+    let sam = Broker::new(dir.path().join("config"), dir.path().join("state"), "true").with_agent_limits(&two).as_agent(Some("torq-agent-sam"));
+    let head = b.repo.head().unwrap();
+    let casey = write_diff(dir.path(), "c.diff", "--- /dev/null\n+++ b/users/casey/packages.json\n@@ -0,0 +1 @@\n+[\"htop\"]\n");
+    let sams = write_diff(dir.path(), "s.diff", "--- /dev/null\n+++ b/users/sam/packages.json\n@@ -0,0 +1 @@\n+[\"htop\"]\n");
+    let policy = write_diff(dir.path(), "p.diff", "--- /dev/null\n+++ b/policy/new.toml\n@@ -0,0 +1 @@\n+x = 1\n");
+    for i in 0..torq_broker::AGENT_WAITING_MAX {
+        b.propose_on(Some(&head), &casey, &format!("htop {i}"), Actor::Agent, false).unwrap();
+    }
+    assert!(format!("{:#}", b.propose_on(Some(&head), &casey, "one more", Actor::Agent, false).unwrap_err()).contains("waiting"));
+    assert_eq!(sam.propose_on(Some(&head), &sams, "sam's, still", Actor::Agent, false).unwrap().body.kind, "proposal");
+    let refused = |who: &str| b.ledger.read_all().unwrap().iter().filter(|e| e.body.kind == "refused" && e.body.data["agent"] == who).count();
+    for _ in 0..torq_broker::AGENT_REFUSALS_AN_HOUR + 3 {
+        let _ = b.propose_on(Some(&head), &policy, "again", Actor::Agent, false);
+    }
+    assert_eq!(refused("torq-agent-casey"), torq_broker::AGENT_REFUSALS_AN_HOUR);
+    assert!(sam.propose_on(Some(&head), &policy, "sam's try", Actor::Agent, false).is_err());
+    assert_eq!(refused("torq-agent-sam"), 1, "sam's agent's refusal is still on the record");
+}
+
+/// `--agent` is the socket's, for an agent's request: with `--actor user` it is refused (main.rs).
+#[test]
+fn an_agent_named_on_a_persons_proposal_is_refused() {
+    let (dir, b) = setup("true");
+    let d = write_diff(dir.path(), "u.diff", "--- /dev/null\n+++ b/users/casey/packages.json\n@@ -0,0 +1 @@\n+[\"htop\"]\n");
+    let head = b.repo.head().unwrap();
+    let out = run_cli(dir.path(), "true", &["propose", "--diff", d.to_str().unwrap(), "--reason", "x", "--base", &head, "--actor", "user", "--agent", "torq-agent-casey"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--agent goes with --actor agent"), "{out:?}");
+    assert!(!b.ledger.read_all().unwrap().iter().any(|e| e.body.kind == "proposal"));
 }
 
 /// The second review of ADR-041: a refusal before the ledger has begun is not entry #1 (setup
@@ -2445,13 +2505,17 @@ fn the_agents_waiting_proposals_that_apply_would_refuse_do_not_count() {
     assert_eq!(still, torq_broker::AGENT_WAITING_MAX);
     b.propose_on(Some(&head), &write_diff(dir.path(), "q.diff", "--- /dev/null\n+++ b/users/casey/packages.json\n@@ -0,0 +1 @@\n+[\"vim\"]\n"), "vim", Actor::Agent, false).unwrap();
 
-    // The owner narrows the list: none of the earlier ones could be applied now, nor count.
+    // The owner narrows the list: none of the earlier ones could be applied now, nor count. (Settings,
+    // since ADR-051 3: an agent's own person's packages are always its to propose.)
     let (dir, b) = setup("true");
+    let casey = || [("torq-agent-casey".to_string(), "casey".to_string())].into_iter().collect();
+    let b = b.with_agent_limits(&torq_broker::agent::Limits { agents: casey(), settings: vec!["services.nginx".into()] });
     let head = b.repo.head().unwrap();
+    let nginx = write_diff(dir.path(), "nginx.diff", "--- /dev/null\n+++ b/nixos/services.json\n@@ -0,0 +1 @@\n+{\"nginx\": {\"enable\": true}}\n");
     for i in 0..torq_broker::AGENT_WAITING_MAX {
-        b.propose_on(Some(&head), &d, &format!("htop {i}"), Actor::Agent, false).unwrap();
+        b.propose_on(Some(&head), &nginx, &format!("nginx {i}"), Actor::Agent, false).unwrap();
     }
-    let b = b.with_agent_limits(&torq_broker::agent::Limits { users: vec![], settings: vec!["services.openssh".into()] });
+    let b = b.with_agent_limits(&torq_broker::agent::Limits { agents: casey(), settings: vec!["services.openssh".into()] });
     let ssh = write_diff(dir.path(), "ssh.diff", "--- /dev/null\n+++ b/nixos/services.json\n@@ -0,0 +1 @@\n+{\"openssh\": {\"enable\": true}}\n");
     b.propose_on(Some(&head), &ssh, "ssh", Actor::Agent, false).unwrap();
 }
@@ -3044,7 +3108,7 @@ struct At {
 
 /// The machine's accounts: casey and viper people, viper an administrator, casey too unless `casey_admin` is false.
 fn accounts(dir: &Path, casey_admin: bool) {
-    fs::write(dir.join("passwd"), "root:x:0:0::/root:/bin/sh\ncasey:x:1000:100::/home/casey:/bin/sh\nviper:x:1001:100::/home/viper:/bin/sh\ntorq-agent:x:990:990::/var/empty:/bin/false\n").unwrap();
+    fs::write(dir.join("passwd"), "root:x:0:0::/root:/bin/sh\ncasey:x:1000:100::/home/casey:/bin/sh\nviper:x:1001:100::/home/viper:/bin/sh\ntorq-agent-casey:x:990:990::/var/empty:/bin/false\n").unwrap();
     fs::write(dir.join("group"), format!("wheel:x:1:{}viper\nusers:x:100:\n", if casey_admin { "casey," } else { "" })).unwrap();
 }
 
@@ -3301,6 +3365,37 @@ fn after_a_restart_a_commit_at_is_armed_again_or_refused_if_its_time_passed() {
     assert!(t.s().run(timer).unwrap().is_none() && t.theme().contains("dark"));
 }
 
+/// The switch that first adds `torq-commit-at-boot` starts it while the apply holds the lock: it
+/// must not fail (that fails the switch, and the apply is undone). With a schedule from an earlier
+/// boot there is work, and that waits for the lock as everything does.
+#[test]
+fn resume_scheduled_does_not_wait_for_the_lock_when_nothing_is_from_an_earlier_boot() {
+    let t = At::new();
+    let state = t.m.dir.path().join("state");
+    let hold = || {
+        let f = fs::File::open(state.join("broker.lock")).unwrap();
+        f.try_lock().unwrap();
+        f
+    };
+    // Nothing scheduled, the lock held: done at once.
+    let held = hold();
+    assert!(t.s().resume().unwrap().is_empty());
+    drop(held);
+    // One scheduled in this boot, the lock held: still nothing to do.
+    let p = t.propose("theme", THEME);
+    t.s().schedule(p, "casey", &At::in_seconds(600)).unwrap();
+    let held = hold();
+    let before = t.m.b.ledger.read_all().unwrap().len();
+    assert!(t.s().resume().unwrap().is_empty());
+    // After a restart it is work: busy while the lock is held, nothing written, done once it is free.
+    fs::write(t.m.dir.path().join("boot_id"), "boot-2\n").unwrap();
+    let e = t.s().resume().unwrap_err();
+    assert!(e.downcast_ref::<torq_broker::Busy>().is_some(), "{e:#}");
+    assert_eq!(t.m.b.ledger.read_all().unwrap().len(), before);
+    drop(held);
+    assert!(t.s().resume().unwrap().is_empty());
+}
+
 #[test]
 fn the_scheduled_commits_are_listed_by_the_broker_binary() {
     let t = At::new();
@@ -3353,7 +3448,7 @@ fn a_commit_at_whose_approver_may_no_longer_is_refused() {
     let e = t.s().schedule(own, "casey", &At::in_seconds(30)).unwrap();
     assert_eq!(t.s().run(e.body.data["timer"].as_u64().unwrap()).unwrap().unwrap().body.kind, "applied");
     // No account by that name any more; the agent's; no name at all.
-    for (by, why) in [("gone", "not who they were"), ("torq-agent", "not a person's account"), ("not a name!", "names no person")] {
+    for (by, why) in [("gone", "not who they were"), ("torq-agent-casey", "not a person's account"), ("not a name!", "names no person")] {
         let q = t.propose(&format!("night-{}", by.len()), NIGHT_LIGHT);
         let sha = t.m.b.ledger.get(q).unwrap().body.data["diff_sha256"].as_str().unwrap().to_string();
         let (seq, timer) = t.forged(q, by, &At::in_seconds(30), &sha);
@@ -3443,6 +3538,124 @@ fn a_saved_desktop_with_another_programs_settings_is_refused() {
     assert!(format!("{e:#}").contains("COSMIC's own settings"), "{e:#}");
     assert_eq!(b.ledger.read_all().unwrap().len(), before, "nothing recorded");
     assert!(!b.repo.root().join("users/casey/desktop.json").exists());
+}
+
+/// Which inputs are TorqOS's releases is the machine's setting: one that cannot be read, or is gone, refuses any
+/// change to the lock (it is no setting with no releases in it), and the releases as a tarball are refused,
+/// never taken as checked (ADR-028, amended 2026-11-12). Refused before anything is fetched or built.
+#[test]
+fn the_releases_setting_unreadable_or_the_releases_as_a_tarball_refuse_a_lock_change() {
+    let lock = |locked: &str| format!("{{\"nodes\": {{\"root\": {{\"inputs\": {{\"torq\": \"torq\"}}}}, \"torq\": {{\"locked\": {locked}}}}}, \"root\": \"root\", \"version\": 7}}");
+    let try_lock = |setting: Option<&str>, locked: &str| -> String {
+        let (dir, repo) = config_dir();
+        let file = dir.path().join("releases.json");
+        if let Some(s) = setting {
+            fs::write(&file, s).unwrap();
+        }
+        let b = Broker::new(&repo, dir.path().join("state"), "true").with_releases_file(&file);
+        b.init().unwrap();
+        let d = write_diff(dir.path(), "lock.diff", &format!("--- /dev/null\n+++ b/flake.lock\n@@ -0,0 +1 @@\n+{}\n", lock(locked)));
+        let p = b.propose_on(Some(&b.repo.head().unwrap()), &d, "lock", Actor::User, false).unwrap();
+        let before = kinds(&b);
+        let e = format!("{:#}", b.apply(p.body.seq, "casey", false).unwrap_err());
+        assert_eq!(kinds(&b).len(), before.len() + 1, "only the refusal recorded: {:?}", kinds(&b));
+        e
+    };
+    let git = r#"{"type": "git", "url": "https://github.com/torqosorg/torqos-releases", "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "narHash": "sha256-x"}"#;
+    for setting in [None, Some("not json"), Some(r#"{"url": "https://not-git"}"#)] {
+        let e = try_lock(setting, git);
+        assert!(e.contains("which inputs are TorqOS's releases cannot be read"), "{setting:?}: {e}");
+    }
+    let setting = r#"{"url": "git+https://github.com/torqosorg/torqos-releases?ref=stable", "former": ["https://github.com/netstacks/torqos-releases"]}"#;
+    for tarball in [
+        r#"{"type": "github", "owner": "netstacks", "repo": "torqos-releases", "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "narHash": "sha256-x"}"#,
+        r#"{"type": "github", "owner": "torqosorg", "repo": "torqos-releases", "host": "evil.example", "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "narHash": "sha256-x"}"#,
+        r#"{"type": "tarball", "url": "https://github.com/torqosorg/torqos-releases/archive/stable.tar.gz", "narHash": "sha256-x"}"#,
+    ] {
+        let e = try_lock(Some(setting), tarball);
+        assert!(e.contains("refused: torq: the releases are taken as git"), "{tarball}: {e}");
+    }
+}
+
+/// A lock that names the releases (its `original`, which Nix compares with flake.nix) but takes TorqOS from
+/// elsewhere (its `locked`, which Nix builds) is refused, however the root's `torq` input reaches that node;
+/// a source honestly moved away (its `original` too) is not this (ADR-028, amended 2026-11-12).
+#[test]
+fn a_lock_that_names_the_releases_but_takes_torqos_from_elsewhere_is_refused() {
+    let setting = r#"{"url": "git+https://github.com/torqosorg/torqos-releases?ref=stable", "former": ["https://github.com/netstacks/torqos-releases"]}"#;
+    let try_lock = |lock: &str| -> String {
+        let (dir, repo) = config_dir();
+        let file = dir.path().join("releases.json");
+        fs::write(&file, setting).unwrap();
+        let b = Broker::new(&repo, dir.path().join("state"), "true").with_releases_file(&file);
+        b.init().unwrap();
+        let d = write_diff(dir.path(), "lock.diff", &format!("--- /dev/null\n+++ b/flake.lock\n@@ -0,0 +1 @@\n+{lock}\n"));
+        let p = b.propose_on(Some(&b.repo.head().unwrap()), &d, "lock", Actor::User, false).unwrap();
+        format!("{:#}", b.apply(p.body.seq, "casey", false).unwrap_err())
+    };
+    let releases = r#"{"type": "git", "url": "https://github.com/netstacks/torqos-releases", "ref": "stable"}"#;
+    let elsewhere = r#"{"type": "git", "url": "https://example.com/elsewhere", "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "narHash": "sha256-x"}"#;
+    let refused = "the lock names TorqOS's releases but takes TorqOS from elsewhere";
+    // The torq node itself.
+    let e = try_lock(&format!(r#"{{"nodes": {{"root": {{"inputs": {{"torq": "torq"}}}}, "torq": {{"original": {releases}, "locked": {elsewhere}}}}}, "root": "root", "version": 7}}"#));
+    assert!(e.contains(&format!("refused: torq: {refused}")), "{e}");
+    // The root's torq input pointed at another node, by name or through another input (follows).
+    let e = try_lock(&format!(r#"{{"nodes": {{"root": {{"inputs": {{"torq": "other"}}}}, "other": {{"original": {releases}, "locked": {elsewhere}}}}}, "root": "root", "version": 7}}"#));
+    assert!(e.contains(&format!("refused: other: {refused}")), "{e}");
+    let e = try_lock(&format!(r#"{{"nodes": {{"root": {{"inputs": {{"torq": ["mid", "t"], "mid": "mid"}}}}, "mid": {{"inputs": {{"t": "deep"}}, "original": {{"type": "path", "path": "/x"}}, "locked": {{"type": "path", "path": "/x", "narHash": "sha256-m"}}}}, "deep": {{"original": {releases}, "locked": {elsewhere}}}}}, "root": "root", "version": 7}}"#));
+    assert!(e.contains(&format!("refused: deep: {refused}")), "{e}");
+    // Honestly elsewhere (`original` too): not this refusal (it goes on to fetch it again, which a test cannot).
+    let e = try_lock(&format!(r#"{{"nodes": {{"root": {{"inputs": {{"torq": "torq"}}}}, "torq": {{"original": {{"type": "git", "url": "https://example.com/elsewhere"}}, "locked": {elsewhere}}}}}, "root": "root", "version": 7}}"#));
+    assert!(!e.contains(refused), "{e}");
+}
+
+/// The same, when no node's `locked` changes: a change to a lock is looked at whatever part of it changed (an
+/// `original` re-labelled, the root's `torq` input pointed at another node), and the node the root's `torq` input
+/// resolves to is judged whether it changed or not. Each case starts from a lock already in the repository.
+#[test]
+fn a_lock_change_that_leaves_every_locked_as_it_was_is_judged_too() {
+    let setting = r#"{"url": "git+https://github.com/torqosorg/torqos-releases?ref=stable", "former": ["https://github.com/netstacks/torqos-releases"]}"#;
+    let try_change = |base: &str, new: &str| -> String {
+        let (dir, repo) = config_dir();
+        fs::write(repo.join("flake.lock"), format!("{base}\n")).unwrap();
+        let file = dir.path().join("releases.json");
+        fs::write(&file, setting).unwrap();
+        let b = Broker::new(&repo, dir.path().join("state"), "true").with_releases_file(&file);
+        b.init().unwrap();
+        let d = write_diff(dir.path(), "lock.diff", &format!("--- a/flake.lock\n+++ b/flake.lock\n@@ -1 +1 @@\n-{base}\n+{new}\n"));
+        let p = b.propose_on(Some(&b.repo.head().unwrap()), &d, "lock", Actor::User, false).unwrap();
+        match b.apply(p.body.seq, "casey", false) {
+            Ok(_) => "applied".into(),
+            Err(e) => format!("{e:#}"),
+        }
+    };
+    let releases = r#"{"type": "git", "url": "https://github.com/torqosorg/torqos-releases", "ref": "stable"}"#;
+    let fork = r#"{"type": "git", "url": "https://example.com/fork"}"#;
+    let fork_locked = r#"{"type": "git", "url": "https://example.com/fork", "rev": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "narHash": "sha256-f"}"#;
+    let path = r#"{"type": "path", "path": "/x"}"#;
+    let path_locked = r#"{"type": "path", "path": "/x", "narHash": "sha256-p"}"#;
+    let lock = |root_torq: &str, nodes: &str| format!(r#"{{"nodes": {{"root": {{"inputs": {{"torq": {root_torq}}}}}, {nodes}}}, "root": "root", "version": 7}}"#);
+    let refused = "the lock names TorqOS's releases but takes TorqOS from elsewhere";
+
+    // On a fork, honestly: its `original` re-labelled as the releases, `locked` as it was.
+    let base = lock(r#""torq""#, &format!(r#""torq": {{"original": {fork}, "locked": {fork_locked}}}"#));
+    let e = try_change(&base, &lock(r#""torq""#, &format!(r#""torq": {{"original": {releases}, "locked": {fork_locked}}}"#)));
+    assert!(e.contains(&format!("refused: torq: {refused}")), "{e}");
+    // The same alongside an unrelated change.
+    let e = try_change(&base, &lock(r#""torq""#, &format!(r#""torq": {{"original": {releases}, "locked": {fork_locked}}}, "other": {{"original": {path}, "locked": {path_locked}}}"#)));
+    assert!(e.contains(&format!("refused: torq: {refused}")), "{e}");
+    // A node already there (named as the releases, taken from a fork) and the root's torq input pointed at it: only the
+    // root changes.
+    let base = lock(r#""torq""#, &format!(r#""torq": {{"original": {path}, "locked": {path_locked}}}, "x": {{"original": {releases}, "locked": {fork_locked}}}"#));
+    let e = try_change(&base, &lock(r#""x""#, &format!(r#""torq": {{"original": {path}, "locked": {path_locked}}}, "x": {{"original": {releases}, "locked": {fork_locked}}}"#)));
+    assert!(e.contains(&format!("refused: x: {refused}")), "{e}");
+    // The torq node already like that, and a change elsewhere: it is judged though it did not change.
+    let base = lock(r#""torq""#, &format!(r#""torq": {{"original": {releases}, "locked": {fork_locked}}}"#));
+    let e = try_change(&base, &lock(r#""torq""#, &format!(r#""torq": {{"original": {releases}, "locked": {fork_locked}}}, "other": {{"original": {path}, "locked": {path_locked}}}"#)));
+    assert!(e.contains(&format!("refused: torq: {refused}")), "{e}");
+    // A torq input that leads nowhere: refused, not passed by.
+    let e = try_change(&base, &lock(r#""gone""#, &format!(r#""torq": {{"original": {path}, "locked": {path_locked}}}"#)));
+    assert!(e.contains("the lock's torq input does not lead to a node of the lock"), "{e}");
 }
 
 /// A desktop saved by an older TorqOS, with another program's settings in it, cleaned by the next save: an undo
@@ -3542,4 +3755,449 @@ fn a_persons_secrets_rules_are_theirs_alone_at_the_broker() {
     // A name twice is no rules file: refused before it is proposed.
     let d = write_diff(cfg.path(), "3.diff", &format!("--- a/users/alice/secrets.json\n+++ b/users/alice/secrets.json\n@@ -1 +1 @@\n-{first}\n+{{\"t\": {{\"kind\": \"token\"}}, \"t\": {{\"kind\": \"ssh-key\"}}}}\n"));
     assert!(b.propose_on(Some(&b.repo.head().unwrap()), &d, "twice", Actor::User, false).is_err());
+}
+
+/// ADR-062 1: a person's projects, the folders they give their agent, are theirs alone, as their secrets' rules are;
+/// each folder inside their own home (as the accounts say it), checked before the change is proposed; their agent
+/// proposes none; and a change of them builds nothing (the agent's sessions read them at their start).
+#[test]
+fn a_persons_projects_are_theirs_alone_inside_their_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let count = dir.path().join("builds");
+    let script = dir.path().join("rebuild");
+    fs::write(&script, format!("#!/bin/sh\necho built >> {}\n", count.display())).unwrap();
+    Command::new("chmod").arg("+x").arg(&script).status().unwrap();
+    let passwd = dir.path().join("passwd");
+    fs::write(&passwd, "root:x:0:0::/root:/bin/sh\nalice:x:1001:100::/home/alice:/bin/sh\ncasey:x:1000:100::/home/casey:/bin/sh\n").unwrap();
+    let (cfg, repo) = config_dir();
+    let casey = [("torq-agent-casey".to_string(), "casey".to_string())].into_iter().collect();
+    let b = Broker::new(&repo, cfg.path().join("state"), script.to_str().unwrap())
+        .with_agent_limits(&torq_broker::agent::Limits { agents: casey, settings: vec![] })
+        .with_passwd(&passwd)
+        .as_agent(Some("torq-agent-casey"));
+    b.init().unwrap();
+    let builds = || fs::read_to_string(&count).map(|t| t.lines().count()).unwrap_or(0);
+    let diff = |name: &str, person: &str, json: &str| write_diff(cfg.path(), name, &format!("--- /dev/null\n+++ b/users/{person}/projects.json\n@@ -0,0 +1 @@\n+{json}\n"));
+    let propose = |d: &Path, actor: Actor| b.propose_on(Some(&b.repo.head().unwrap()), d, "Project web", actor, false);
+    // Outside the home, the home itself, a hidden folder of it, another's home: refused before it is proposed.
+    for (i, (person, json, why)) in [
+        ("alice", r#"{"web.folder": "/home/casey/web"}"#, "not inside your home (/home/alice)"),
+        ("alice", r#"{"web.folder": "/home/alice"}"#, "not inside your home"),
+        ("alice", r#"{"web.folder": "/home/alice/.ssh"}"#, "not inside your home"),
+        ("alice", r#"{"web.folder": "/etc"}"#, "not inside your home"),
+        ("alice", r#"{"a.folder": "/home/alice/code", "b.folder": "/home/alice/code/b"}"#, "inside project a's"),
+        ("nobody", r#"{"web.folder": "/home/nobody/web"}"#, "nobody has no home"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let e = format!("{:#}", propose(&diff(&format!("bad{i}.diff"), person, json), Actor::User).unwrap_err());
+        assert!(e.contains(why), "{json}: {e}");
+    }
+    // Her agent proposes none of hers, nor its own person's.
+    assert!(propose(&diff("agent.diff", "casey", r#"{"web.folder": "/home/casey/web"}"#), Actor::Agent).is_err(), "an agent gives itself no folder");
+    // Inside her home: proposed, and applied by her alone.
+    let first = r#"{"web.folder": "/home/alice/code/web", "web.harness": "claude-code"}"#;
+    let p = propose(&diff("ok.diff", "alice", first), Actor::User).unwrap();
+    assert_eq!(p.body.tier, "user");
+    let e = format!("{:#}", b.apply(p.body.seq, "casey", false).unwrap_err());
+    assert!(e.contains("a person's projects (the folders they give their agent) are theirs alone"), "{e}");
+    b.apply(p.body.seq, "alice", false).unwrap();
+    // (The first change of a configuration is built whatever it is, as a person's desktop's first save is.) A
+    // project more: no build.
+    let built = builds();
+    let more = write_diff(cfg.path(), "more.diff", &format!("--- a/users/alice/projects.json\n+++ b/users/alice/projects.json\n@@ -1 +1 @@\n-{first}\n+{{\"web.folder\": \"/home/alice/code/web\", \"notes.folder\": \"/home/alice/My Notes\"}}\n"));
+    let p = propose(&more, Actor::User).unwrap();
+    let applied = b.apply(p.body.seq, "alice", false).unwrap();
+    assert_eq!(builds(), built, "a project is added without a build");
+    assert!(format!("{:#}", b.revert(applied.body.seq, "casey").unwrap_err()).contains("theirs alone"));
+    b.revert(applied.body.seq, "alice").unwrap();
+    assert_eq!(builds(), built, "nor its undo");
+}
+
+/// `without-asking` (ADR-051 and ADR-052 4, amended 2026-11-13 and 2026-11-16): a change that newly says it of a
+/// person's own secret is known for it when it is proposed (`standing`, which the socket asks their password
+/// by); one that takes it back, or leaves it as it was, is not; and an undo, which asks no password, never
+/// brings it back. The same holds of a file that says it in the words from before 2026-11-16
+/// (`never-even-tainted`, with `never` and `first-use` for being asked): no old word is a way round the password.
+#[test]
+fn a_change_that_makes_a_secret_without_asking_is_known_for_it() {
+    for (asked, unasked, asked_again) in [("each-use", "without-asking", "each-use"), ("never", "never-even-tainted", "first-use")] {
+        let (cfg, b) = setup("true");
+        let rule = |approve: &str, host: &str| format!("{{\"gh\": {{\"kind\": \"token\", \"https\": {{\"hosts\": [\"{host}\"]}}, \"actors\": [\"torq-agent\"], \"approve\": \"{approve}\"}}}}");
+        let propose = |name: &str, body: String| {
+            let d = write_diff(cfg.path(), name, &body);
+            b.propose_on(Some(&b.repo.head().unwrap()), &d, "Secret gh", Actor::User, false).unwrap()
+        };
+        let change = |from: String, to: String| format!("--- a/users/alice/secrets.json\n+++ b/users/alice/secrets.json\n@@ -1 +1 @@\n-{from}\n+{to}\n");
+        let p = propose("1.diff", format!("--- /dev/null\n+++ b/users/alice/secrets.json\n@@ -0,0 +1 @@\n+{}\n", rule(asked, "api.github.com")));
+        assert!(p.body.data.get("standing").is_none(), "{asked}: nothing standing in it");
+        b.apply(p.body.seq, "alice", false).unwrap();
+        let up = propose("2.diff", change(rule(asked, "api.github.com"), rule(unasked, "api.github.com")));
+        assert_eq!(up.body.data["standing"], serde_json::json!(["users/alice/secrets.json: gh"]), "{unasked}");
+        b.apply(up.body.seq, "alice", false).unwrap();
+        let same = propose("3.diff", change(rule(unasked, "api.github.com"), rule(unasked, "uploads.github.com")));
+        assert!(same.body.data.get("standing").is_none(), "said already: nothing new to ask a password for");
+        b.apply(same.body.seq, "alice", false).unwrap();
+        let down = propose("4.diff", change(rule(unasked, "uploads.github.com"), rule(asked_again, "uploads.github.com")));
+        assert!(down.body.data.get("standing").is_none(), "taking it back asks nothing");
+        let taken = b.apply(down.body.seq, "alice", false).unwrap();
+        let before = b.repo.head().unwrap();
+        let e = format!("{:#}", b.revert(taken.body.seq, "alice").unwrap_err());
+        assert!(e.contains("would once more let alice's agent use the secret gh without asking") && e.ends_with("which asks their password: request system secret approve gh without-asking user alice"), "{e}");
+        assert_eq!(b.repo.head().unwrap(), before, "nothing was undone");
+        // A new file that says it, and the system's rules, which never may.
+        let d = write_diff(cfg.path(), "5.diff", &format!("--- /dev/null\n+++ b/users/bob/secrets.json\n@@ -0,0 +1 @@\n+{}\n", rule(unasked, "api.github.com")));
+        let new = b.propose_on(Some(&b.repo.head().unwrap()), &d, "Secret gh", Actor::User, false).unwrap();
+        assert_eq!(new.body.data["standing"], serde_json::json!(["users/bob/secrets.json: gh"]));
+        let d = write_diff(cfg.path(), "6.diff", &format!("--- /dev/null\n+++ b/secrets/system.json\n@@ -0,0 +1 @@\n+{{\"gh\": {{\"kind\": \"token\", \"approve\": \"{unasked}\"}}}}\n"));
+        let e = format!("{:#}", b.propose_on(Some(&b.repo.head().unwrap()), &d, "The system's", Actor::User, false).unwrap_err());
+        assert!(e.contains("not the system's"), "{e}");
+    }
+}
+
+/// An undo is judged by what it leaves, not by the change it undoes: a change that only moved the line saying
+/// `without-asking` has the word on both its sides, and undone after the person took the word away it would
+/// put the word back where it first stood, with no password asked. So too where the line says it in the word
+/// from before 2026-11-16.
+#[test]
+fn an_undo_that_would_bring_without_asking_back_is_refused_by_what_it_leaves() {
+    for unasked in ["without-asking", "never-even-tainted"] {
+        let (cfg, b) = setup("true");
+        let propose = |name: &str, body: &str| {
+            let d = write_diff(cfg.path(), name, body);
+            b.propose_on(Some(&b.repo.head().unwrap()), &d, "Secret gh", Actor::User, false).unwrap()
+        };
+        let word = format!("    \"approve\": \"{unasked}\",\n");
+        let between = "    \"actors\": [\n      \"torq-agent\"\n    ],\n    \"https\": {\n      \"hosts\": [\n        \"api.github.com\"\n      ]\n    },\n";
+        let added = |text: &str| text.lines().map(|l| format!("+{l}\n")).collect::<String>();
+        let kept = |text: &str| text.lines().map(|l| format!(" {l}\n")).collect::<String>();
+        let first = format!("{{\n  \"gh\": {{\n{word}{between}    \"kind\": \"token\"\n  }}\n}}\n");
+        let p = propose("1.diff", &format!("--- /dev/null\n+++ b/users/alice/secrets.json\n@@ -0,0 +1,14 @@\n{}", added(&first)));
+        b.apply(p.body.seq, "alice", false).unwrap();
+        // The line moved, and nothing else: the word on both sides.
+        let moved = propose("2.diff", &format!("--- a/users/alice/secrets.json\n+++ b/users/alice/secrets.json\n@@ -2,12 +2,12 @@\n   \"gh\": {{\n-{word}{}+{word}     \"kind\": \"token\"\n   }}\n", kept(between)));
+        assert!(moved.body.data.get("standing").is_none(), "it says nothing new");
+        let moved = b.apply(moved.body.seq, "alice", false).unwrap();
+        // The person takes the word away.
+        let gone = propose("3.diff", &format!("--- a/users/alice/secrets.json\n+++ b/users/alice/secrets.json\n@@ -10,4 +10,3 @@\n     }},\n-{word}     \"kind\": \"token\"\n   }}\n"));
+        b.apply(gone.body.seq, "alice", false).unwrap();
+        let rules = |b: &Broker| String::from_utf8(b.repo.file_at("HEAD", "users/alice/secrets.json", 65536).unwrap().unwrap().content).unwrap();
+        assert!(!rules(&b).contains(unasked));
+        let before = b.repo.head().unwrap();
+        let e = format!("{:#}", b.revert(moved.body.seq, "alice").unwrap_err());
+        assert!(e.contains("would once more let alice's agent use the secret") && e.contains("which asks their password: request system secret approve ") && e.ends_with(" without-asking user alice"), "{unasked}: {e}");
+        assert_eq!(b.repo.head().unwrap(), before, "nothing was undone");
+        assert!(!rules(&b).contains(unasked));
+    }
+}
+
+/// KNOWN-GAPS 6t: a build that fails because Nix found its own cache damaged (as a power cut mid-build leaves it)
+/// is run again once with the cache removed. A damaged database elsewhere (the store's) is left alone, and so is a
+/// fault Nix reports as ignored and carries on past (the command then failed for a reason of its own): the change
+/// fails as before. The line ends as a progress line would (\r): it is still read.
+#[test]
+fn a_build_failing_on_a_damaged_nix_cache_clears_it_and_builds_again() {
+    for (said, db, clears) in [
+        ("error:", "CACHE/fetcher-cache-v4.sqlite", true),
+        ("error:", "/nix/var/nix/db/db.sqlite", false),
+        ("error (ignored): error:", "CACHE/eval-cache-v6/x.sqlite", false),
+    ] {
+        let (dir, repo) = config_dir();
+        let cache = dir.path().join("home/.cache/nix");
+        fs::create_dir_all(&cache).unwrap();
+        let db = db.replace("CACHE", &cache.display().to_string());
+        let said = format!("{said} executing SQLite statement 'pragma synchronous = off': database disk image is malformed, database disk image is malformed (in '{db}')");
+        let rebuild = format!("if [ -d '{}' ]; then printf '%s\\r' \"{said}\" >&2; exit 1; fi", cache.display());
+        let b = Broker::new(&repo, dir.path().join("state"), rebuild).with_nix_cache(&cache);
+        b.init().unwrap();
+        let d = write_diff(dir.path(), "nl.diff", NIGHT_LIGHT);
+        let p = b.propose(&d, "night light", Actor::User, false).unwrap();
+        assert_eq!(b.apply(p.body.seq, "casey", false).is_ok(), clears, "{said}");
+        assert_eq!(cache.exists(), !clears, "{said}");
+    }
+}
+
+/// What a build leaves running may hold its stderr open for good: the broker passes it on for a moment after the
+/// build ends, then goes on, its lock no longer held.
+#[test]
+fn a_build_that_leaves_a_process_holding_its_output_does_not_hold_the_broker() {
+    let (dir, b) = setup("sleep 60 </dev/null >/dev/null & echo left >&2");
+    let b = b.with_nix_cache(dir.path().join("cache"));
+    let d = write_diff(dir.path(), "nl.diff", NIGHT_LIGHT);
+    let p = b.propose(&d, "night light", Actor::User, false).unwrap();
+    let started = std::time::Instant::now();
+    b.apply(p.body.seq, "casey", false).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+/// Decline (ADR-051, amended: the owner, 2026-11-10): a person turns a waiting proposal down, on the
+/// record, and no path applies it after — a plain apply, a commit confirmed, a commit at.
+#[test]
+fn a_declined_proposal_is_never_applied_by_any_path() {
+    let t = At::new();
+    let p = t.propose("theme", THEME);
+    let d = t.s().decline(p, "casey").unwrap();
+    assert_eq!((d.body.kind.as_str(), d.body.approved_by.as_deref(), d.body.data["proposal"].as_u64()), ("declined", Some("casey"), Some(p)));
+    for err in [
+        t.m.b.apply(p, "casey", true).unwrap_err(),
+        t.m.b.apply_confirmed(p, "casey", true, 5).unwrap_err(),
+        t.s().schedule(p, "casey", &At::in_seconds(60)).unwrap_err(),
+    ] {
+        assert!(format!("{err:#}").contains("declined"), "{err:#}");
+    }
+    assert!(t.theme().contains("dark"), "nothing applied");
+    assert!(format!("{:#}", t.s().decline(p, "viper").unwrap_err()).contains("declined already"));
+    t.m.b.ledger.verify().unwrap();
+}
+
+/// A commit at waiting for a proposal that is declined is cancelled first, on the record, and its
+/// timer's run applies nothing.
+#[test]
+fn declining_a_scheduled_proposal_cancels_its_commit_at() {
+    let t = At::new();
+    let p = t.propose("theme", THEME);
+    let s = t.s().schedule(p, "casey", &At::in_seconds(30)).unwrap();
+    let timer = s.body.data["timer"].as_u64().unwrap();
+    // Declined by viper, not by casey who scheduled it: the decline cancels it all the same (ADR-051, amended).
+    let d = t.s().decline(p, "viper").unwrap();
+    let cancelled = t.m.b.ledger.read_all().unwrap().into_iter().find(|e| e.body.kind == "apply_cancelled").expect("cancelled, ledgered");
+    assert_eq!((cancelled.body.data["scheduled"].as_u64(), cancelled.body.data["proposal"].as_u64()), (Some(s.body.seq), Some(p)));
+    assert_eq!((cancelled.body.approved_by.as_deref(), d.body.approved_by.as_deref()), (Some("viper"), Some("viper")));
+    assert!(cancelled.body.seq < d.body.seq && d.body.data["cancelled"].as_u64() == Some(cancelled.body.seq));
+    assert!(t.m.log().contains(&format!("cancel {timer}")), "its timer stopped");
+    assert!(t.s().scheduled().unwrap().is_empty());
+    assert!(t.s().run(timer).unwrap().is_none(), "its run finds nothing");
+    assert!(t.theme().contains("dark"));
+}
+
+/// Only a waiting proposal is declined: one applied is reverted instead, a refused one never waited,
+/// and an entry that is no proposal is not one.
+#[test]
+fn only_a_waiting_proposal_is_declined() {
+    let t = At::new();
+    let p = t.propose("theme", THEME);
+    let a = t.m.b.apply(p, "casey", false).unwrap();
+    let e = format!("{:#}", t.s().decline(p, "casey").unwrap_err());
+    assert!(e.contains("applied already") && e.contains(&format!("revert {}", a.body.seq)), "{e}");
+    assert!(format!("{:#}", t.s().decline(1, "casey").unwrap_err()).contains("not a proposal"));
+    let (dir, b) = setup("true");
+    let policy = write_diff(dir.path(), "p.diff", "--- /dev/null\n+++ b/policy/new.toml\n@@ -0,0 +1 @@\n+x = 1\n");
+    assert!(b.propose_on(Some(&b.repo.head().unwrap()), &policy, "loosen", Actor::Agent, false).is_err());
+    let refused = b.ledger.read_all().unwrap().pop().unwrap();
+    assert_eq!(refused.body.kind, "refused");
+    let s = torq_broker::at::Scheduler::new(&b, "true", "true");
+    assert!(format!("{:#}", s.decline(refused.body.seq, "casey").unwrap_err()).contains("refused proposal"));
+    assert!(s.decline(refused.body.seq, "not a name!").is_err());
+}
+
+/// A declined proposal no longer waits: the agent's cap frees its slot.
+#[test]
+fn declining_frees_the_agents_slot() {
+    let (dir, b) = setup("true");
+    let head = b.repo.head().unwrap();
+    let d = write_diff(dir.path(), "p.diff", "--- /dev/null\n+++ b/users/casey/packages.json\n@@ -0,0 +1 @@\n+[\"htop\"]\n");
+    let first = b.propose_on(Some(&head), &d, "htop 0", Actor::Agent, false).unwrap();
+    for i in 1..torq_broker::AGENT_WAITING_MAX {
+        b.propose_on(Some(&head), &d, &format!("htop {i}"), Actor::Agent, false).unwrap();
+    }
+    assert!(format!("{:#}", b.propose_on(Some(&head), &d, "one more", Actor::Agent, false).unwrap_err()).contains("waiting"));
+    torq_broker::at::Scheduler::new(&b, "true", "true").decline(first.body.seq, "casey").unwrap();
+    b.propose_on(Some(&head), &d, "one more, now", Actor::Agent, false).unwrap();
+}
+
+/// An agent's proposal written straight into the ledger, as `agent`'s, with no diff kept: it can never land.
+fn dead_proposal(b: &Broker, agent: &str, n: usize) {
+    for i in 0..n {
+        b.ledger.append(NewEntry {
+            actor: "agent".into(),
+            approved_by: None,
+            kind: "proposal".into(),
+            tier: "user".into(),
+            tainted: true,
+            reason: format!("dead {i}"),
+            data: serde_json::json!({ "agent": agent, "files": ["users/casey/packages.json"], "diff_sha256": "0".repeat(64), "base": b.repo.head().unwrap() }),
+        }).unwrap();
+    }
+}
+
+/// The review of Decline: the waiting count looks at an agent's newest AGENT_WAITING_LOOK not done, so
+/// dying proposals newer than its live ones would push those out of sight, and it could pass the cap.
+/// It cannot: an agent has at most AGENT_WAITING_LOOK proposals not done at all, live or not.
+#[test]
+fn dying_proposals_cannot_hide_the_live_ones() {
+    let (dir, b) = setup("true");
+    let head = b.repo.head().unwrap();
+    let d = write_diff(dir.path(), "p.diff", "--- /dev/null\n+++ b/users/casey/packages.json\n@@ -0,0 +1 @@\n+[\"htop\"]\n");
+    for i in 0..torq_broker::AGENT_WAITING_MAX - 1 {
+        b.propose_on(Some(&head), &d, &format!("htop {i}"), Actor::Agent, false).unwrap();
+    }
+    dead_proposal(&b, "torq-agent-casey", torq_broker::AGENT_WAITING_LOOK);
+    // Without the limit: the window holds only the dead ones, none counts, and a twentieth and more pass.
+    let e = format!("{:#}", b.propose_on(Some(&head), &d, "one more", Actor::Agent, false).unwrap_err());
+    assert!(e.contains("neither applied nor declined"), "{e}");
+}
+
+/// The limit is each agent's own: another agent's not-done proposals, however many, block no one else.
+#[test]
+fn the_not_done_limit_is_each_agents_own() {
+    let (dir, b) = setup("true");
+    dead_proposal(&b, "torq-agent-sam", torq_broker::AGENT_WAITING_LOOK + 5);
+    let d = write_diff(dir.path(), "p.diff", "--- /dev/null\n+++ b/users/casey/packages.json\n@@ -0,0 +1 @@\n+[\"htop\"]\n");
+    assert_eq!(b.propose_on(Some(&b.repo.head().unwrap()), &d, "htop", Actor::Agent, false).unwrap().body.kind, "proposal");
+}
+
+/// A commit at whose proposal was declined without its schedule being cancelled (a ledger from
+/// elsewhere, say): apply's own check stops its run, on the record.
+#[test]
+fn a_timer_run_of_a_declined_proposal_applies_nothing() {
+    let t = At::new();
+    let p = t.propose("theme", THEME);
+    let s = t.s().schedule(p, "casey", &At::in_seconds(30)).unwrap();
+    let timer = s.body.data["timer"].as_u64().unwrap();
+    t.m.b.ledger.append(NewEntry {
+        actor: "user".into(),
+        approved_by: Some("casey".into()),
+        kind: "declined".into(),
+        tier: "system".into(),
+        tainted: false,
+        reason: "declined, its schedule left".into(),
+        data: serde_json::json!({ "proposal": p }),
+    }).unwrap();
+    assert_eq!(t.s().scheduled().unwrap().len(), 1, "still scheduled");
+    let r = t.s().run(timer).unwrap().expect("settled");
+    assert!(r.body.kind == "apply_refused" && r.body.reason.contains("declined"), "{r:?}");
+    assert!(t.theme().contains("dark"));
+}
+
+/// A declined proposal leaves the machine as the ledger says: nothing for `status` to report.
+#[test]
+fn status_after_a_decline_is_clean() {
+    let (dir, b, _) = setup_with_system();
+    let d = write_diff(dir.path(), "nl.diff", NIGHT_LIGHT);
+    let p = b.propose(&d, "Night light", Actor::User, false).unwrap();
+    torq_broker::at::Scheduler::new(&b, "true", "true").decline(p.body.seq, "casey").unwrap();
+    let s = b.status().unwrap();
+    assert!(s.problems().is_empty(), "{:?}", s.problems());
+    b.ledger.verify().unwrap();
+}
+
+/// A proposal whose apply failed waits again (ADR-008: a person may apply it again): it counts against
+/// the agent's cap, and it may be declined.
+#[test]
+fn a_failed_apply_still_waits() {
+    let (dir, b) = setup("false");
+    let head = b.repo.head().unwrap();
+    let d = write_diff(dir.path(), "p.diff", "--- /dev/null\n+++ b/users/casey/packages.json\n@@ -0,0 +1 @@\n+[\"htop\"]\n");
+    let first = b.propose_on(Some(&head), &d, "htop 0", Actor::Agent, false).unwrap();
+    assert!(b.apply(first.body.seq, "casey", true).is_err());
+    assert_eq!(b.ledger.read_all().unwrap().pop().unwrap().body.kind, "apply_failed");
+    for i in 1..torq_broker::AGENT_WAITING_MAX {
+        b.propose_on(Some(&head), &d, &format!("htop {i}"), Actor::Agent, false).unwrap();
+    }
+    assert!(format!("{:#}", b.propose_on(Some(&head), &d, "one more", Actor::Agent, false).unwrap_err()).contains("waiting"), "the failed one counts");
+    let s = torq_broker::at::Scheduler::new(&b, "true", "true");
+    assert_eq!(s.decline(first.body.seq, "casey").unwrap().body.kind, "declined");
+    b.propose_on(Some(&head), &d, "one more, now", Actor::Agent, false).unwrap();
+}
+
+/// The not-done limit exactly (step 5's second review): 99 not done, one more is taken; at 100, refused; past it,
+/// refused.
+#[test]
+fn the_not_done_limit_is_exactly_its_number() {
+    let n = torq_broker::AGENT_WAITING_LOOK;
+    for (dead, ok) in [(n - 2, true), (n - 1, true), (n, false), (n + 1, false)] {
+        let (dir, b) = setup("true");
+        dead_proposal(&b, "torq-agent-casey", dead);
+        let d = write_diff(dir.path(), "p.diff", "--- /dev/null\n+++ b/users/casey/packages.json\n@@ -0,0 +1 @@\n+[\"htop\"]\n");
+        let r = b.propose_on(Some(&b.repo.head().unwrap()), &d, "htop", Actor::Agent, false);
+        assert_eq!(r.is_ok(), ok, "{dead} not done: {r:?}");
+        if !ok {
+            assert!(format!("{:#}", r.unwrap_err()).contains("neither applied nor declined"));
+        }
+    }
+}
+
+/// Step 5's second review: schedule says a declined proposal was declined, before anything else it would say of it
+/// (that it is tainted, here) — so a person is told the one thing that settles it.
+#[test]
+fn a_declined_proposal_is_said_declined_first_when_scheduled() {
+    let t = At::new();
+    let d = write_diff(t.m.dir.path(), "theme.diff", THEME);
+    let p = t.m.b.propose_on(Some(&t.m.b.repo.head().unwrap()), &d, "theme", Actor::User, true).unwrap().body.seq;
+    t.s().decline(p, "casey").unwrap();
+    let e = format!("{:#}", t.s().schedule(p, "casey", &At::in_seconds(30)).unwrap_err());
+    assert!(e.contains("was declined") && !e.contains("untrusted"), "{e}");
+}
+
+/// A system secret's rule names only agents this machine has: a name with no
+/// agent in the broker's map (a typo, a person with none) is refused, so a person given that name later does not
+/// inherit the secret. Taking a stale name out is never refused.
+#[test]
+fn a_system_secret_names_only_agents_that_exist() {
+    let (dir, b) = setup("true");
+    let rule = |actor: &str| format!("{{\"ci\": {{\"kind\": \"token\", \"https\": {{\"hosts\": [\"api.github.com\"]}}, \"actors\": [\"{actor}\"]}}}}");
+    let head = || b.repo.head().unwrap();
+    let ghost = write_diff(dir.path(), "g.diff", &format!("--- /dev/null\n+++ b/secrets/system.json\n@@ -0,0 +1 @@\n+{}\n", rule("torq-agent-ghost")));
+    let e = format!("{:#}", b.propose_on(Some(&head()), &ghost, "ci for ghost", Actor::User, false).unwrap_err());
+    assert!(e.contains("torq-agent-ghost") && e.contains("no agent"), "{e}");
+    let casey = write_diff(dir.path(), "c.diff", &format!("--- /dev/null\n+++ b/secrets/system.json\n@@ -0,0 +1 @@\n+{}\n", rule("torq-agent-casey")));
+    let p = b.propose_on(Some(&head()), &casey, "ci for casey's agent", Actor::User, false).unwrap();
+    b.apply(p.body.seq, "casey", false).unwrap();
+    // Casey's agent gone from the map: the name taken out is a change like any other.
+    let b = Broker::new(b.repo.root(), dir.path().join("state"), "true").with_agent_limits(&torq_broker::agent::Limits { agents: Default::default(), settings: vec![] });
+    let out = write_diff(dir.path(), "o.diff", &format!("--- a/secrets/system.json\n+++ b/secrets/system.json\n@@ -1 +1 @@\n-{}\n+{}\n", rule("torq-agent-casey"), rule("sam")));
+    b.propose_on(Some(&b.repo.head().unwrap()), &out, "ci for sam", Actor::User, false).unwrap();
+}
+
+/// Only what a change adds is judged against the map: two stale agent names (both agents gone) do not wedge the
+/// file. Each is taken out one change at a time, an unrelated edit goes through, and a new name with no agent is
+/// still refused.
+#[test]
+fn stale_agent_names_do_not_wedge_the_systems_rules() {
+    let (dir, b) = setup("true");
+    let both = "{\"ci\": {\"kind\": \"token\", \"https\": {\"hosts\": [\"api.github.com\"]}, \"actors\": [\"torq-agent-casey\"]}, \"deploy\": {\"kind\": \"token\", \"https\": {\"hosts\": [\"api.github.com\"]}, \"actors\": [\"torq-agent-casey\"]}}";
+    let d = write_diff(dir.path(), "1.diff", &format!("--- /dev/null\n+++ b/secrets/system.json\n@@ -0,0 +1 @@\n+{both}\n"));
+    let p = b.propose_on(Some(&b.repo.head().unwrap()), &d, "two for casey's agent", Actor::User, false).unwrap();
+    b.apply(p.body.seq, "casey", false).unwrap();
+    // Casey's agent gone from the map: both names are stale.
+    let b = Broker::new(b.repo.root(), dir.path().join("state"), "true").with_agent_limits(&torq_broker::agent::Limits { agents: Default::default(), settings: vec![] });
+    let change = |name: &str, from: &str, to: &str| {
+        let d = write_diff(dir.path(), name, &format!("--- a/secrets/system.json\n+++ b/secrets/system.json\n@@ -1 +1 @@\n-{from}\n+{to}\n"));
+        b.propose_on(Some(&b.repo.head().unwrap()), &d, name, Actor::User, false)
+    };
+    let one_out = both.replacen("\"actors\": [\"torq-agent-casey\"]", "\"actors\": []", 1);
+    let p = change("2.diff", both, &one_out).expect("one stale name taken out, the other still there");
+    b.apply(p.body.seq, "casey", false).unwrap();
+    let other = one_out.replace("api.github.com\"]}, \"actors\": []", "api.github.com\", \"uploads.github.com\"]}, \"actors\": []");
+    let p = change("3.diff", &one_out, &other).expect("an unrelated edit, a stale name still there");
+    b.apply(p.body.seq, "casey", false).unwrap();
+    let ghost = other.replace("\"actors\": []", "\"actors\": [\"torq-agent-ghost\"]");
+    let e = format!("{:#}", change("4.diff", &other, &ghost).unwrap_err());
+    assert!(e.contains("torq-agent-ghost") && e.contains("no agent"), "{e}");
+}
+
+/// KNOWN-GAPS 6t: a rebuild set by hand that switches before it builds, and then fails on a damaged Nix cache, is not
+/// run again: it had already changed the system, and a second run would switch twice. The cache is removed all the
+/// same and the change fails. One that had not changed the system is run again, as before.
+#[test]
+fn a_rebuild_that_already_switched_is_not_run_again_on_a_damaged_cache() {
+    for (switches, runs_again) in [(false, true), (true, false)] {
+        let (dir, repo) = config_dir();
+        let cache = dir.path().join("home/.cache/nix");
+        fs::create_dir_all(&cache).unwrap();
+        let link = dir.path().join("current-system");
+        std::os::unix::fs::symlink("/nix/store/old-system", &link).unwrap();
+        let db = format!("{}/fetcher-cache-v4.sqlite", cache.display());
+        let said = format!("error: executing SQLite statement 'x': malformed database schema (t), malformed database schema (t) (in '{db}')");
+        let switch = if switches { format!("ln -sfn /nix/store/new-system '{}'; ", link.display()) } else { String::new() };
+        let count = dir.path().join("runs");
+        let rebuild = format!("echo run >> '{}'; {switch}if [ -d '{}' ]; then printf '%s\\n' \"{said}\" >&2; exit 1; fi", count.display(), cache.display());
+        let b = Broker::new(&repo, dir.path().join("state"), rebuild).with_nix_cache(&cache).with_current_system(&link);
+        b.init().unwrap();
+        let d = write_diff(dir.path(), "nl.diff", NIGHT_LIGHT);
+        let p = b.propose(&d, "night light", Actor::User, false).unwrap();
+        assert_eq!(b.apply(p.body.seq, "casey", false).is_ok(), runs_again, "switches: {switches}");
+        assert!(!cache.exists(), "the damaged cache is removed either way (switches: {switches})");
+    }
 }

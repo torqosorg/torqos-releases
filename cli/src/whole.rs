@@ -24,6 +24,9 @@ pub const MAP: &[(&str, &str, bool)] = &[
     ("environment systemPackages", "system packages", true),
     ("users users <name> packages", "users <name> packages", true),
     ("users users <name> flatpaks", "users <name> flatpaks", false),
+    // A person's projects, the folders they give their agent (ADR-062 1): theirs alone, kept in their own file.
+    ("users users <name> agent project <name> folder", "users <name> agent project <name> folder", true),
+    ("users users <name> agent project <name> harness", "users <name> agent project <name> harness", true),
     // The old list of services (services.json): shown, and emptied, never added to (OLD_SERVICES).
     ("torq services enabled", "services", false),
 ];
@@ -63,10 +66,10 @@ pub fn shorthands_after(path: &[String], is_place: impl Fn(&[String]) -> bool) -
         if !alias || pat.len() != path.len() + 1 {
             continue;
         }
-        let mut name = None;
+        let mut names = Vec::new();
         let fits = pat.iter().zip(path).enumerate().all(|(i, (p, w))| match *p {
             "<name>" => {
-                name = Some(w.clone());
+                names.push(w.clone());
                 !is_place(&[&path[..i], std::slice::from_ref(w)].concat())
             }
             p => p == w,
@@ -75,7 +78,8 @@ pub fn shorthands_after(path: &[String], is_place: impl Fn(&[String]) -> bool) -
         if !fits || is_place(&[path.to_vec(), vec![next.clone()]].concat()) {
             continue;
         }
-        let real = nixos.split(' ').map(|p| if p == "<name>" { name.clone().unwrap_or_default() } else { p.to_string() }).collect::<Vec<_>>().join(" ");
+        let mut names = names.into_iter();
+        let real = nixos.split(' ').map(|p| if p == "<name>" { names.next().unwrap_or_default() } else { p.to_string() }).collect::<Vec<_>>().join(" ");
         out.push((next, hand.to_string(), real));
     }
     out
@@ -102,17 +106,18 @@ fn translate(words: &[String], from: usize, aliases_only: bool) -> Option<Vec<St
         if words.len() < a.len() {
             continue;
         }
-        let mut name = None;
+        let mut names = Vec::new();
         let ok = a.iter().zip(words).all(|(p, w)| {
             if *p == "<name>" {
-                name = Some(w.clone());
+                names.push(w.clone());
                 true
             } else {
                 p == w
             }
         });
         if ok {
-            let mut out: Vec<String> = b.iter().map(|p| if *p == "<name>" { name.clone().unwrap_or_default() } else { p.to_string() }).collect();
+            let mut names = names.into_iter();
+            let mut out: Vec<String> = b.iter().map(|p| if *p == "<name>" { names.next().unwrap_or_default() } else { p.to_string() }).collect();
             out.extend_from_slice(&words[a.len()..]);
             return Some(out);
         }
@@ -131,7 +136,7 @@ pub struct Whole<'a> {
 pub fn software_allowed(d: &Data) -> Result<()> {
     let dev = d.settings.get("torq").and_then(|t| t.pointer("/dev/enable")).and_then(serde_json::Value::as_bool) == Some(true);
     if d.source.as_deref().is_some_and(software::writable_folder) && !dev {
-        bail!("TorqOS from a folder (path:) is for developing TorqOS, with `torq dev enable true`: root builds from it");
+        bail!("TorqOS from a folder (path:) is for developing TorqOS, with the setting `torq dev enable` set to true: root builds from it");
     }
     Ok(())
 }
@@ -315,7 +320,7 @@ impl Whole<'_> {
         if let Some(h) = self.hand(words, &d.config)? {
             if let ["services", name, ..] = h.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
                 let now = OLD_SERVICES.iter().find(|(old, _)| old == name).map_or("services <name> enable true", |(_, new)| new);
-                bail!("torq services enabled is the old list of services: `set {now}` turns it on (TorqOS's protections apply however it is turned on)");
+                bail!("the setting `torq services enabled` is the old list of services: `set {now}` turns it on (TorqOS's protections apply however it is turned on)");
             }
             if let Ok(t) = self.schema.resolve_in(&h, Some(&d.config)) {
                 if self.schema.nodes.get(&t.node).and_then(|n| n.ty.as_deref()) == Some("package") {
@@ -377,7 +382,11 @@ impl Whole<'_> {
         let values = match (&hand, &old_place) {
             (Some(h), _) => !self.schema.resolve_in(h, Some(&d.config))?.values.is_empty(),
             (None, Some(_)) => false,
-            (None, None) => !self.tree.locate(words).map_err(|e| self.hint(words, e))?.2.is_empty(),
+            // (What the files hold and the system's settings no longer know: the whole of it, below.)
+            (None, None) => match self.tree.locate(words) {
+                Err(_) if settings::holds(&d.settings, words) => false,
+                found => !found.map_err(|e| self.hint(words, e))?.2.is_empty(),
+            },
         };
         if values {
             let r = match &hand {
@@ -439,6 +448,48 @@ impl Whole<'_> {
         Ok(crate::tree::display_set_entries(&all))
     }
 
+    /// `| display defaults` below `path`: the known default of each setting at or below it, one per
+    /// line, marked `(set)` where the configuration sets it. Only what NixOS declares as a plain value
+    /// is known; a setting with another kind of default is not listed. A whole configuration is too
+    /// many: a place is asked for.
+    pub fn display_defaults(&self, d: &Data, path: &[String]) -> Result<String> {
+        let path: &[String] = &self.spelled(path);
+        if path.is_empty() {
+            bail!("| display defaults needs a place: `show services openssh | display defaults`");
+        }
+        self.below(d, path)?;
+        let Some((at, found)) = self.tree.defaults_below(path) else {
+            return Ok(format!("No default is known for {}.\n", path.join(" ")));
+        };
+        if found.is_empty() {
+            return Ok(format!("No default is known at or below {}.\n", at.join(" ")));
+        }
+        let set = self.entries(d);
+        let mut out = String::new();
+        for (loc, v) in found {
+            let is_set = set.iter().any(|(w, _)| w.starts_with(&loc));
+            out.push_str(&format!("{}: {}{}\n", loc.join(" "), crate::nixos::default_text(v), if is_set { " (set)" } else { "" }));
+        }
+        Ok(out)
+    }
+
+    /// What `set <words>` replaces, as one short line, before it is done: the known default of a
+    /// NixOS setting nothing sets yet. None for anything else (a setting already set, one TorqOS keeps
+    /// in its own files, one with no known default, or an empty one — an empty list or text says
+    /// nothing).
+    pub fn replaced_default(&self, d: &Data, words: &[String]) -> Option<String> {
+        let words: &[String] = &self.spelled(words);
+        if self.hand(words, &d.config).ok().flatten().is_some() {
+            return None;
+        }
+        let r = self.tree.resolve(words).ok()?;
+        let v = r.default.filter(|v| !matches!(v, serde_json::Value::String(s) if s.is_empty()) && !matches!(v, serde_json::Value::Array(a) if a.is_empty()))?;
+        if self.entries(d).iter().any(|(w, _)| w.starts_with(&r.loc)) {
+            return None;
+        }
+        Some(format!("{} replaces NixOS's default {}", r.loc.join(" "), crate::nixos::default_text(v)))
+    }
+
     /// The path entries are shown below: an old name's, by its NixOS path.
     fn shown_path(&self, d: &Data, path: &[String]) -> Vec<String> {
         translate(path, 1, true).filter(|_| self.schema.resolve_in(path, Some(&d.config)).is_ok()).unwrap_or_else(|| path.to_vec())
@@ -467,7 +518,7 @@ impl Whole<'_> {
         let catalog = self.schema.nodes.get("services").and_then(|n| n.values.clone()).unwrap_or_default();
         match words {
             [s, name] if s == "services" && catalog.contains_key(name) => {
-                anyhow::anyhow!("{e:#} (TorqOS's catalog: `torq services enabled {name}`)")
+                anyhow::anyhow!("{e:#} (TorqOS's catalog: the setting `torq services enabled {name}`)")
             }
             _ => e,
         }
@@ -657,6 +708,37 @@ mod tests {
         assert!(!x.is_place(&w("virtualisation docker enable")));
     }
 
+    /// A setting TorqOS removed, still in a machine's files (a configuration from a repository, or from
+    /// before an update): `delete` takes it out by the words it is written with, whole; nothing is set
+    /// that way, an abbreviation or a value of it is not understood, and the fence still holds.
+    #[test]
+    fn what_the_schema_no_longer_knows_is_deleted_and_never_set() {
+        let t = t();
+        let x = Whole { schema: &t.schema, tree: &t.tree };
+        let mut d = Data::default();
+        d.settings = settings::load([(
+            "nixos/torq.json",
+            br#"{"agent":{"doctor":{"enable":true,"journal":true},"model":{"url":"https://example.org/m.gguf"}},"dev":{"enable":true},"broker":{"gone":"x"}}"# as &[u8],
+        )])
+        .unwrap();
+        assert!(x.show(&d, &[]).unwrap().contains("doctor"), "it is shown, as it is in the files");
+        let e = format!("{:#}", x.set(&mut d, &w("torq agent doctor enable false")).unwrap_err());
+        assert!(e.contains("no such setting"), "never set: {e}");
+        for line in ["torq agent doc", "torq agent doctor enable true", "torq agent doctor nothing", "torq agent nothing"] {
+            let before = d.clone();
+            let e = format!("{:#}", x.delete(&mut d, &w(line)).unwrap_err());
+            assert!(e.contains("no such setting"), "{line}: {e}");
+            assert_eq!(d, before, "{line}: nothing changed");
+        }
+        let e = format!("{:#}", x.delete(&mut d, &w("torq broker gone")).unwrap_err());
+        assert!(e.contains("not changeable in the configuration tree"), "the fence holds for words the schema does not know: {e}");
+        assert_eq!(x.delete(&mut d, &w("torq agent doctor journal")).unwrap(), Deleted::Done, "one setting below it");
+        assert_eq!(x.delete(&mut d, &w("torq agent doctor")).unwrap(), Deleted::Done);
+        assert_eq!(x.delete(&mut d, &w("torq agent model")).unwrap(), Deleted::Done);
+        assert_eq!(d.settings["torq"], serde_json::json!({"dev": {"enable": true}, "broker": {"gone": "x"}}), "exactly what was named, and what it left empty");
+        assert!(format!("{:#}", x.delete(&mut d, &w("torq agent doctor")).unwrap_err()).contains("no such setting"), "gone: the words mean nothing now");
+    }
+
     #[test]
     fn the_map_is_the_hand_made_schemas() {
         // Every file-backed setting of the hand-made schema has its NixOS path, and that path is a
@@ -685,6 +767,30 @@ fn a_person_added_in_the_candidate_can_have_software_in_it() {
     x.set(&mut d, &w("users users alice packages btop")).unwrap();
     assert!(x.show(&d, &w("users users alice")).unwrap().contains("packages [ btop ];"));
     assert_eq!(x.delete(&mut d, &w("users users alice packages btop")).unwrap(), Deleted::Done);
+}
+
+/// ADR-062 1: a person's projects through the whole tree: set by their short name or by NixOS's, kept in their own
+/// file under `<project>.<setting>`, shown by NixOS's name, and deleted project by project.
+#[cfg(test)]
+#[test]
+fn a_persons_projects_are_kept_in_their_own_file() {
+    let (schema, tree) = (Schema::parse(include_str!("schema-fixture.json")).unwrap(), Tree::parse(include_str!("nixos-fixture.json")).unwrap());
+    let x = Whole { schema: &schema, tree: &tree };
+    let w = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+    let mut d = Data::default();
+    x.set(&mut d, &w("users dev agent project web folder /home/dev/code/web")).unwrap();
+    x.set(&mut d, &w("users users dev agent project notes folder /home/dev/notes")).unwrap();
+    let file = &d.config.files["users/dev/projects.json"];
+    assert_eq!(file.render(), "{\n  \"notes.folder\": \"/home/dev/notes\",\n  \"web.folder\": \"/home/dev/code/web\"\n}\n");
+    let shown = x.display_set(&d, &w("users users dev agent")).unwrap();
+    assert!(shown.contains("set users users dev agent project web folder /home/dev/code/web"), "{shown}");
+    // Not a folder's whole path: refused, in the words typed.
+    let e = format!("{:#}", x.set(&mut d, &w("users dev agent project web folder code/web")).unwrap_err());
+    assert!(e.contains("a folder's whole path"), "{e}");
+    // A harness only from those this machine enabled (the fixture's: none).
+    assert!(x.set(&mut d, &w("users dev agent project web harness claude-code")).is_err());
+    assert_eq!(x.delete(&mut d, &w("users dev agent project web")).unwrap(), Deleted::Done);
+    assert_eq!(d.config.files["users/dev/projects.json"].render(), "{\n  \"notes.folder\": \"/home/dev/notes\"\n}\n");
 }
 
 #[cfg(test)]

@@ -11,15 +11,135 @@ use std::collections::BTreeMap;
 pub const SYSTEM_RULES: &str = "secrets/system.json";
 /// A person's own rules: `users/<person>/` and this.
 pub const PERSON_RULES: &str = "secrets.json";
-/// The agent's account (ADR-041): the only actor besides people.
+/// The word for the agent in a person's own rules: that person's own agent (`torq-agent-<person>`, ADR-051 3),
+/// and no one else's. A system rule names each agent by its account
+/// instead (`torq-agent-<person>`): this word there would say no one's agent (ADR-052, amended 2026-11-12).
 pub const AGENT: &str = "torq-agent";
 /// The daemon that uses secrets (`torq-secrets`, its own account): the only caller of the broker's `secret-use`.
 pub const DAEMON: &str = "torq-secrets";
 /// Where the daemon listens: one loopback port, a path for each use (`/system/<secret>/<host>/…`,
 /// `/user/<person>/<secret>/<host>/…`).
 pub const PORT: u16 = 7800;
+/// How long a use of a secret waits at the broker for its person's answer (ADR-051 and ADR-052 4, amended 2026-11-13): the
+/// broker refuses it then, and whoever asked for the use waits a little longer than this.
+pub const ASK_WAIT_SECONDS: u64 = 120;
+/// The header an agent's request says what the use is for in, in its own words: shown to the person asked as
+/// the agent's, never sent on to the host.
+pub const REASON_HEADER: &str = "x-torq-reason";
 /// The header an agent's request names its session in.
 pub const SESSION_HEADER: &str = "x-torq-session";
+
+/// The model proxy's account (ADR-057, `modules/model-proxy.nix`): the one account a model's key is ever handed to
+/// (ADR-059): the broker's socket answers `secret-model-key` to this account, by its kernel-read uid, and to no other.
+pub const MODEL_PROXY: &str = "torq-model-proxy";
+/// How long the model proxy keeps a key it was handed, in seconds, before it asks again: a key deleted, replaced or
+/// no longer allowed stops being added within this (ADR-059).
+pub const MODEL_KEY_SECONDS: u64 = 30;
+/// The API key TorqOS gives the agent's harness in place of the real one (the settings behind
+/// `torq agent provider`, `modules/agent.nix`, which reads this same file): plainly not a key. Only a request that carries exactly this in its `x-api-key`
+/// is given the person's key by the model proxy (ADR-059); any other is passed on as it came.
+pub const MODEL_KEY_PLACEHOLDER: &str = include_str!("../model-key-placeholder").trim_ascii_end();
+
+/// A model's service whose API key TorqOS keeps as a secret and the model proxy adds (ADR-059, ADR-064). Each
+/// named provider has a fixed host and header; `Custom` uses the administrator's `torq agent endpoint` with a
+/// Bearer token. Never a rule's or a caller's to choose the host or header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Provider {
+    Anthropic,
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+    Custom,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 4] = [Provider::Anthropic, Provider::OpenAi, Provider::OpenRouter, Provider::Custom];
+
+    /// As a rule and a person say it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "anthropic",
+            Provider::OpenAi => "openai",
+            Provider::OpenRouter => "openrouter",
+            Provider::Custom => "custom",
+        }
+    }
+
+    pub fn from_word(w: &str) -> Option<Provider> {
+        Provider::ALL.into_iter().find(|p| p.word() == w)
+    }
+
+    /// Its name, as a person reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "Anthropic",
+            Provider::OpenAi => "OpenAI",
+            Provider::OpenRouter => "OpenRouter",
+            Provider::Custom => "Custom",
+        }
+    }
+
+    /// The fixed host its key is sent to (empty for `Custom`, whose host comes from `torq agent endpoint`).
+    pub const fn host(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "api.anthropic.com",
+            Provider::OpenAi => "api.openai.com",
+            Provider::OpenRouter => "openrouter.ai",
+            Provider::Custom => "",
+        }
+    }
+
+    /// The one header its key goes in.
+    pub const fn header(self) -> &'static str {
+        match self {
+            Provider::Anthropic => "x-api-key",
+            Provider::OpenAi | Provider::OpenRouter | Provider::Custom => "authorization",
+        }
+    }
+
+    /// Whether the key is sent as `Bearer <key>` in its header (OpenAI-compatible providers).
+    pub const fn bearer(self) -> bool {
+        !matches!(self, Provider::Anthropic)
+    }
+
+    /// The header value sent for `key` (or for `MODEL_KEY_PLACEHOLDER` when asking the proxy to substitute it).
+    pub fn header_value(self, key: &str) -> String {
+        if self.bearer() {
+            format!("Bearer {key}")
+        } else {
+            key.to_string()
+        }
+    }
+}
+
+/// A model use: the secret is the API key of this provider's models, added by the model proxy to the requests of
+/// the agent the rule lets use it, and sent nowhere else (ADR-059).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    pub provider: Provider,
+}
+
+/// What the broker answers the model proxy's `secret-model-key` (its output, one line of JSON): the key, and which secret it is (`system/<name>`, `user/<person>/<name>`:
+/// what the record names); or none, and why, in words for the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ModelKey {
+    Key { secret: String, value: String },
+    None { why: String },
+}
+
+/// The words for "this agent has no key for this provider's models": what to type, and where else.
+pub fn no_model_key(person: &str, provider: Provider) -> String {
+    let w = provider.word();
+    let where_to = if provider.host().is_empty() { "your configured custom model endpoint" } else { provider.host() };
+    format!(
+        "TorqOS has no {} API key for {person}'s agent. {person} gives one at a terminal: `request system secret set {w} user {person}`, then `request system secret allow {w} model {w} user {person}` (or on the Secrets page of TorqOS Settings). Your agent never sees it: TorqOS adds it to your agent's requests to {where_to}.",
+        provider.name(),
+    )
+}
 
 /// The most secrets one file names, and the most hosts one use names.
 pub const MAX_SECRETS: usize = 64;
@@ -40,27 +160,50 @@ pub enum Kind {
     SshKey,
 }
 
-/// When a person is asked before the agent uses the secret. A tainted session is always asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// When a person is asked before their agent uses the secret. TorqOS cannot see what an agent has read (a web
+/// page or a log line can carry instructions meant for it), so a use is asked each time, unless the person
+/// said otherwise for this secret: `without-asking`, a person's own standing word for one secret of theirs
+/// (never the system's), which a commit sets only with their password.
+///
+/// Rules written before 2026-11-16 used four words (ADR-052 4, amended): they are read as what they did in
+/// practice once every agent's use counted as one that follows untrusted text, never as anything looser.
+/// `first-use` and `never` asked at every use: they read as `each-use`. `never-even-tainted` was the one
+/// that did not ask: it reads as `without-asking`. A rule is written back in today's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Approve {
-    EachUse,
     #[default]
-    FirstUse,
-    Never,
+    EachUse,
+    WithoutAsking,
 }
 
 impl Approve {
     pub fn word(self) -> &'static str {
         match self {
             Approve::EachUse => "each-use",
-            Approve::FirstUse => "first-use",
-            Approve::Never => "never",
+            Approve::WithoutAsking => "without-asking",
         }
     }
 
+    /// A word a person types, or a rule written today says.
     pub fn from_word(w: &str) -> Option<Approve> {
-        [Approve::EachUse, Approve::FirstUse, Approve::Never].into_iter().find(|a| a.word() == w)
+        [Approve::EachUse, Approve::WithoutAsking].into_iter().find(|a| a.word() == w)
+    }
+
+    /// A word as a stored rule may say it: today's, or one from before (the type's words say what each reads as).
+    fn from_stored(w: &str) -> Option<Approve> {
+        match w {
+            "first-use" | "never" => Some(Approve::EachUse),
+            "never-even-tainted" => Some(Approve::WithoutAsking),
+            w => Approve::from_word(w),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Approve {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let w = String::deserialize(d)?;
+        Approve::from_stored(&w).ok_or_else(|| serde::de::Error::custom(format!("{w:?} is not when a person is asked (each-use, without-asking)")))
     }
 }
 
@@ -106,6 +249,9 @@ pub struct Rule {
     pub https: Option<Https>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<Ssh>,
+    /// The key of a provider's models, added by the model proxy (ADR-059): such a secret has no other use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Model>,
     /// Who may use it besides its owner: `torq-agent`; for a system secret, people too (`parse_person` refuses them in a person's).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actors: Vec<String>,
@@ -116,7 +262,7 @@ pub struct Rule {
 impl Rule {
     /// A new secret's rule: nobody's use yet.
     pub fn new(kind: Kind) -> Rule {
-        Rule { kind, https: None, ssh: None, actors: Vec::new(), approve: Approve::default() }
+        Rule { kind, https: None, ssh: None, model: None, actors: Vec::new(), approve: Approve::default() }
     }
 }
 
@@ -208,6 +354,22 @@ pub fn check(rules: &Rules) -> Result<(), String> {
                 return Err(at(format!("no key of {h} is known: ssh {h} once at a terminal, check its key, then allow it")));
             }
         }
+        // A model's key goes to its model alone, and is never asked about: it has no other use, and no word of when
+        // a person is asked (ADR-059).
+        if let Some(m) = &r.model {
+            if r.kind != Kind::Token {
+                return Err(at("an SSH key is never sent: it is no model's key".into()));
+            }
+            if r.https.is_some() || r.ssh.is_some() {
+                return Err(at(format!("the key of {}'s models is for them alone: it has no https or ssh use", m.provider.name())));
+            }
+            if r.approve != Approve::EachUse {
+                return Err(at("a model's key is added to each of the agent's requests to its model, and no one is asked: there is no word of when to ask for it".into()));
+            }
+            if let Some((other, _)) = rules.iter().find(|(n, o)| n.as_str() < name.as_str() && o.model.is_some_and(|x| x.provider == m.provider)) {
+                return Err(format!("secrets {other} and {name} are both the key of {}'s models: one secret is, in one file", m.provider.name()));
+            }
+        }
         if r.actors.len() > MAX_SECRETS {
             return Err(at("too many actors".into()));
         }
@@ -218,8 +380,8 @@ pub fn check(rules: &Rules) -> Result<(), String> {
     Ok(())
 }
 
-/// A rules file read and checked.
-pub fn parse(bytes: &[u8]) -> Result<Rules, String> {
+/// A rules file read and checked: what a person's and the system's have in common.
+fn read(bytes: &[u8]) -> Result<Rules, String> {
     if bytes.len() as u64 > MAX_FILE {
         return Err(format!("larger than {} KiB", MAX_FILE / 1024));
     }
@@ -228,10 +390,55 @@ pub fn parse(bytes: &[u8]) -> Result<Rules, String> {
     Ok(rules)
 }
 
-/// A person's own rules file: as `parse`, and only the agent besides them may use their secrets. Another
+/// The system's rules file, read and checked: its actors are people and agent accounts, each by name.
+pub fn parse(bytes: &[u8]) -> Result<Rules, String> {
+    let rules = read(bytes)?;
+    if let Some((name, _)) = rules.iter().find(|(_, r)| r.actors.iter().any(|a| a == AGENT)) {
+        return Err(format!("secret {name}: {AGENT:?} says no one's agent in the system's rules: name each agent that may use it by its account, {AGENT}-<person>"));
+    }
+    // Whether an agent's use is asked is the person's own to give up, for a secret of their own: an
+    // administrator's rule cannot give it up for the people whose agents it names.
+    if let Some((name, _)) = rules.iter().find(|(_, r)| r.approve == Approve::WithoutAsking) {
+        return Err(format!("secret {name}: \"{}\" is a person's own to say, of their own secret: not the system's", Approve::WithoutAsking.word()));
+    }
+    Ok(rules)
+}
+
+/// The secrets of a person's own rules that are `without-asking` in `after` and are not in `before`: what a
+/// change to the rules newly lets the agent use unasked. A file that is not
+/// a rules file names none: nothing is used by it.
+pub fn standing_added(before: Option<&[u8]>, after: Option<&[u8]>) -> Vec<String> {
+    let standing = |b: Option<&[u8]>| -> Vec<String> {
+        b.and_then(|b| parse_person(b).ok()).unwrap_or_default().into_iter().filter(|(_, r)| r.approve == Approve::WithoutAsking).map(|(n, _)| n).collect()
+    };
+    let was = standing(before);
+    standing(after).into_iter().filter(|n| !was.contains(n)).collect()
+}
+
+/// What a change's entry says it makes `without-asking` (its `standing`, as the broker recorded it), said for
+/// the person about to approve it, in words that are not the proposer's: empty when it makes nothing so. The one
+/// wording, for the dialog and the terminal.
+pub fn standing_said(data: &serde_json::Value) -> String {
+    let which: Vec<String> = data["standing"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str())
+        .map(|s| match s.split_once(": ") {
+            Some((file, name)) => format!("secret {name} ({file})"),
+            None => s.to_string(),
+        })
+        .collect();
+    if which.is_empty() {
+        return String::new();
+    }
+    format!("YOUR AGENT WILL USE {} WITHOUT ASKING YOU, WHATEVER IT HAS READ. ", which.join(", "))
+}
+
+/// A person's own rules file: as the system's, and only the agent besides them may use their secrets. Another
 /// person is given a secret as a system secret, by an administrator.
 pub fn parse_person(bytes: &[u8]) -> Result<Rules, String> {
-    let rules = parse(bytes)?;
+    let rules = read(bytes)?;
     if let Some((name, r)) = rules.iter().find(|(_, r)| r.actors.iter().any(|a| a != AGENT)) {
         let other = r.actors.iter().find(|a| *a != AGENT).cloned().unwrap_or_default();
         return Err(format!("secret {name}: {other:?} is not the agent: a person's secret is used by them, and the agent if they say so"));
@@ -371,9 +578,9 @@ mod tests {
 
     #[test]
     fn a_rule_as_written() {
-        let r = one(r#"{"github-ci":{"kind":"token","https":{"hosts":["api.github.com"]},"actors":["torq-agent"]}}"#).unwrap();
+        let r = one(r#"{"github-ci":{"kind":"token","https":{"hosts":["api.github.com"]},"actors":["torq-agent-alice"]}}"#).unwrap();
         let g = &r["github-ci"];
-        assert_eq!(g.approve, Approve::FirstUse, "asked the first time, unless the rule says otherwise");
+        assert_eq!(g.approve, Approve::EachUse, "asked each time, unless the rule says otherwise");
         let h = g.https.as_ref().unwrap();
         assert_eq!((h.header.as_str(), h.prefix.as_str()), ("Authorization", "Bearer "));
         assert_eq!(parse(render(&r).as_bytes()).unwrap(), r, "what is written reads back the same");
@@ -443,6 +650,54 @@ mod tests {
         assert!(parse_person(br#"{"t":{"kind":"token","actors":["torq-agent"]}}"#).is_ok());
         assert!(parse_person(br#"{"t":{"kind":"token","actors":["sam"]}}"#).is_err());
         assert!(parse(br#"{"t":{"kind":"token","actors":["sam"]}}"#).is_ok(), "a system secret may be a person's to use");
+        // Whose agent: a person's own rules say theirs; the system's name each agent's account (ADR-052, amended 2026-11-12).
+        assert!(parse(br#"{"t":{"kind":"token","actors":["torq-agent-sam"]}}"#).is_ok(), "a system secret may be sam's agent's");
+        let e = parse(br#"{"t":{"kind":"token","actors":["sam","torq-agent"]}}"#).unwrap_err();
+        assert!(e.contains("no one's agent") && e.contains("torq-agent-<person>"), "{e}");
+    }
+
+    /// `without-asking` is a person's own, of their own secret: the system's rules cannot say it; and a change
+    /// that newly says it is known for what it is, whatever else it changes.
+    #[test]
+    fn without_asking_is_a_persons_own_word() {
+        let unasked = br#"{"t":{"kind":"token","actors":["torq-agent"],"approve":"without-asking"}}"#;
+        let asked = br#"{"t":{"kind":"token","actors":["torq-agent"],"approve":"each-use"}}"#;
+        assert_eq!(parse_person(unasked).unwrap()["t"].approve, Approve::WithoutAsking);
+        let e = parse(br#"{"t":{"kind":"token","actors":["torq-agent-sam"],"approve":"without-asking"}}"#).unwrap_err();
+        assert!(e.contains("not the system's"), "{e}");
+        assert_eq!(standing_added(Some(asked), Some(unasked)), ["t"]);
+        assert_eq!(standing_added(None, Some(unasked)), ["t"], "a new file");
+        assert!(standing_added(Some(unasked), Some(unasked)).is_empty(), "said already: nothing new");
+        assert!(standing_added(Some(unasked), Some(asked)).is_empty() && standing_added(Some(unasked), None).is_empty(), "taken back");
+        let two = br#"{"t":{"kind":"token","approve":"without-asking"},"u":{"kind":"token","approve":"without-asking"}}"#;
+        assert_eq!(standing_added(Some(unasked), Some(two)), ["u"]);
+        assert_eq!(standing_said(&serde_json::json!({"standing": ["users/dev/secrets.json: gh"]})), "YOUR AGENT WILL USE secret gh (users/dev/secrets.json) WITHOUT ASKING YOU, WHATEVER IT HAS READ. ");
+    }
+
+    /// A rules file written before 2026-11-16 says when a person is asked in four words. Each reads as what it
+    /// did then, never as anything looser: `first-use` and `never` asked at every use of an agent's, so they are
+    /// `each-use`; only `never-even-tainted` did not ask, so only it is `without-asking` (and, as then, the
+    /// system's rules may not say it, and a change that newly says it is known as one). Written back, a rule
+    /// says today's words; a person types only today's.
+    #[test]
+    fn a_rule_from_before_is_never_looser() {
+        let rule = |w: &str| format!(r#"{{"t":{{"kind":"token","actors":["torq-agent"],"approve":"{w}"}}}}"#);
+        for (old, now) in [("first-use", Approve::EachUse), ("never", Approve::EachUse), ("each-use", Approve::EachUse), ("never-even-tainted", Approve::WithoutAsking), ("without-asking", Approve::WithoutAsking)] {
+            let r = parse_person(rule(old).as_bytes()).unwrap();
+            assert_eq!(r["t"].approve, now, "{old}");
+            assert!(render(&r).contains(&format!("\"approve\": \"{}\"", now.word())), "{old}: written back in today's words");
+        }
+        assert!(parse_person(rule("always").as_bytes()).is_err() && parse_person(rule("sometimes").as_bytes()).is_err());
+        assert!(parse(rule("never-even-tainted").replace("torq-agent", "torq-agent-sam").as_bytes()).unwrap_err().contains("not the system's"));
+        assert!(parse(rule("never").replace("torq-agent", "torq-agent-sam").as_bytes()).is_ok());
+        // Moving between an old word and today's for the same thing is no change of what is asked.
+        assert!(standing_added(Some(rule("never-even-tainted").as_bytes()), Some(rule("without-asking").as_bytes())).is_empty());
+        assert_eq!(standing_added(Some(rule("never").as_bytes()), Some(rule("without-asking").as_bytes())), ["t"]);
+        assert!(standing_added(Some(rule("each-use").as_bytes()), Some(rule("never").as_bytes())).is_empty());
+        for typed in ["first-use", "never", "never-even-tainted"] {
+            assert_eq!(Approve::from_word(typed), None, "{typed}: not a word to type any more");
+        }
+        assert_eq!((Approve::from_word("each-use"), Approve::from_word("without-asking")), (Some(Approve::EachUse), Some(Approve::WithoutAsking)));
     }
 
     /// A throwaway key, made for this test alone (ssh-keygen -t ed25519 -N ""), and its public half as ssh-keygen wrote it.
@@ -462,6 +717,52 @@ mod tests {
         assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
         assert_eq!(base64_decode("a"), None);
     }
+    /// A model's key (ADR-059, ADR-064): a token, for its provider's models alone, never asked about, one in a file; a
+    /// person's own for their own agent, a system one for the agents it names. Its host and header are fixed.
+    #[test]
+    fn a_models_key_is_for_its_model_alone() {
+        let r = parse_person(br#"{"anthropic":{"kind":"token","model":{"provider":"anthropic"},"actors":["torq-agent"]}}"#).unwrap();
+        assert_eq!(r["anthropic"].model, Some(Model { provider: Provider::Anthropic }));
+        assert_eq!(parse_person(render(&r).as_bytes()).unwrap(), r, "what is written reads back the same");
+        for (word, p) in [("openai", Provider::OpenAi), ("openrouter", Provider::OpenRouter), ("custom", Provider::Custom)] {
+            let r = parse_person(format!(r#"{{"k":{{"kind":"token","model":{{"provider":"{word}"}},"actors":["torq-agent"]}}}}"#).as_bytes()).unwrap();
+            assert_eq!(r["k"].model, Some(Model { provider: p }));
+            assert_eq!(parse_person(render(&r).as_bytes()).unwrap(), r);
+            assert_eq!(Provider::from_word(word), Some(p));
+        }
+        assert!(parse(br#"{"k":{"kind":"token","model":{"provider":"anthropic"},"actors":["torq-agent-sam"]}}"#).is_ok(), "a system one, for an agent it names");
+        for bad in [
+            r#"{"k":{"kind":"ssh-key","model":{"provider":"anthropic"}}}"#,
+            r#"{"k":{"kind":"token","model":{"provider":"anthropic"},"https":{"hosts":["api.anthropic.com"]}}}"#,
+            r#"{"k":{"kind":"token","model":{"provider":"unknown"}}}"#,
+            r#"{"k":{"kind":"token","model":{"provider":"anthropic","host":"evil.example"}}}"#,
+            r#"{"k":{"kind":"token","model":{"provider":"anthropic"},"approve":"without-asking"}}"#,
+            r#"{"a":{"kind":"token","model":{"provider":"anthropic"}},"b":{"kind":"token","model":{"provider":"anthropic"}}}"#,
+        ] {
+            assert!(parse_person(bad.as_bytes()).is_err(), "{bad}");
+        }
+        let e = parse(br#"{"a":{"kind":"token","model":{"provider":"anthropic"}},"b":{"kind":"token","model":{"provider":"anthropic"}}}"#).unwrap_err();
+        assert!(e.contains("secrets a and b are both"), "{e}");
+        assert_eq!((Provider::Anthropic.host(), Provider::Anthropic.header(), Provider::Anthropic.bearer()), ("api.anthropic.com", "x-api-key", false));
+        assert_eq!((Provider::OpenAi.host(), Provider::OpenAi.header(), Provider::OpenAi.bearer()), ("api.openai.com", "authorization", true));
+        assert_eq!((Provider::OpenRouter.host(), Provider::OpenRouter.header(), Provider::OpenRouter.bearer()), ("openrouter.ai", "authorization", true));
+        assert_eq!((Provider::Custom.host(), Provider::Custom.header(), Provider::Custom.bearer()), ("", "authorization", true));
+        assert_eq!(Provider::Anthropic.header_value("k"), "k");
+        assert_eq!(Provider::OpenAi.header_value("k"), "Bearer k");
+        assert_eq!(Provider::from_word("anthropic"), Some(Provider::Anthropic));
+        assert_eq!(Provider::from_word("Anthropic"), None);
+        // The placeholder: one line, plainly not a key, the same text the module reads.
+        assert_eq!(MODEL_KEY_PLACEHOLDER, "not-a-key:the-torqos-model-proxy-adds-it");
+        // The broker's answer, as both sides read it.
+        let k = ModelKey::Key { secret: "user/sam/anthropic".into(), value: "v".into() };
+        assert_eq!(serde_json::to_string(&k).unwrap(), r#"{"key":{"secret":"user/sam/anthropic","value":"v"}}"#);
+        assert_eq!(serde_json::from_str::<ModelKey>(r#"{"none":{"why":"w"}}"#).unwrap(), ModelKey::None { why: "w".into() });
+        let said = no_model_key("sam", Provider::Anthropic);
+        assert!(said.contains("request system secret set anthropic user sam") && said.contains("allow anthropic model anthropic user sam") && said.contains("Secrets page"), "{said}");
+        let custom = no_model_key("sam", Provider::Custom);
+        assert!(custom.contains("custom model endpoint") && custom.contains("allow custom model custom user sam"), "{custom}");
+    }
+
     #[test]
     fn names() {
         assert!(name_ok("github-ci") && name_ok("a_1") && !name_ok("") && !name_ok("-x") && !name_ok("a/b") && !name_ok(".x") && !name_ok(&"a".repeat(65)));

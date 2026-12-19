@@ -175,9 +175,10 @@ fn answer(reply: &Reply) -> std::result::Result<i32, Refusal> {
         return Err(refused(anyhow::anyhow!("root runs torq-broker itself, not through the socket")));
     }
     let read = |p: &str| std::fs::read_to_string(p).with_context(|| format!("reading {p}"));
-    let who = socket::caller(uid, &read("/etc/passwd").map_err(&refused)?, &read("/etc/group").map_err(&refused)?).map_err(&refused)?;
     socket::check_args(&req.args).map_err(&refused)?;
     let settings = Settings::read(Path::new(config::FIXED), false).map_err(&refused)?.context("no /etc/torq/broker.json").map_err(&refused)?;
+    // Which accounts are agents, and whose: the broker's map (ADR-051 3), never the caller's word.
+    let who = socket::caller(uid, &read("/etc/passwd").map_err(&refused)?, &read("/etc/group").map_err(&refused)?, &settings.agent).map_err(&refused)?;
 
     // The request's files, private to root, gone when this is.
     let scratch = Scratch::new(Path::new(SCRATCH)).map_err(&refused)?;
@@ -202,10 +203,14 @@ fn answer(reply: &Reply) -> std::result::Result<i32, Refusal> {
     // Whose a scheduled commit is: its approver may cancel it (the ledger's word, not the caller's).
     let user = match (name, seq) {
         ("cancel-scheduled", Some(seq)) => scheduled_by(&settings.state_dir, seq),
+        // Whose agent proposed it: whom it served when it proposed, as the broker ledgered it (ADR-051 3).
+        ("decline", Some(seq)) => agent_served(&settings.state_dir, seq),
+        // Whom a waiting use is asked of: the broker's own record of it, never the caller's word.
+        ("secret-approve" | "secret-deny", Some(n)) => torq_broker::ask::person_asked(&settings.state_dir, n),
         _ => sub.try_get_one::<String>("user").ok().flatten().cloned(),
     };
     let change = match (name, seq) {
-        ("apply" | "schedule" | "revert", Some(seq)) => change(&settings.state_dir, seq, if name == "revert" { "applied" } else { "proposal" }),
+        ("apply" | "schedule" | "revert" | "decline", Some(seq)) => change(&settings.state_dir, seq, if name == "revert" { "applied" } else { "proposal" }),
         _ => None,
     };
     // A commit confirmed holds everyone else's changes back while it waits: its own case.
@@ -224,7 +229,13 @@ fn answer(reply: &Reply) -> std::result::Result<i32, Refusal> {
                 return Err(refused(anyhow::anyhow!("from the desktop a system change is approved in its dialog, not by a password in the request")));
             }
             let secret = sub.try_get_one::<String>("name").ok().flatten().map(|n| (n.as_str(), user.as_deref()));
-            approve_in_dialog(pid, uid, &approval_text(name, &settings.state_dir, seq, secret)).map_err(&refused)?;
+            // A grant's dialog says all of what is granted: which secret, and for how long.
+            let grant = (name == "secret-grant").then(|| sub.try_get_one::<u32>("minutes").ok().flatten().map_or(String::new(), |m| format!("for {m} minutes, whatever it reads meanwhile")));
+            let text = match grant {
+                Some(g) => crate::printable(&format!("Let your agent use {} without asking, {g}", secret.map_or("a secret".to_string(), |(n, u)| if u.is_some() { format!("your secret {n}") } else { format!("the system's secret {n}") }))),
+                None => approval_text(name, &settings.state_dir, seq, secret),
+            };
+            approve_in_dialog(pid, uid, &text).map_err(&refused)?;
         }
         Gate::Password => match req.password.as_deref() {
             None => return Err(Refusal { json, code: socket::NEED_PASSWORD, why: format!("this needs {}'s password", who.name) }),
@@ -274,6 +285,7 @@ fn approval_text(cmd: &str, state_dir: &Path, seq: Option<u64>, secret: Option<(
     let verb = match cmd {
         "apply" => "Apply",
         "schedule" => "Schedule",
+        "decline" => "Decline",
         "revert" => "Undo",
         "remote-key" => return "Show this machine's key for its configuration repository".to_string(),
         "secret-set" | "secret-delete" | "secret-show" => {
@@ -289,11 +301,18 @@ fn approval_text(cmd: &str, state_dir: &Path, seq: Option<u64>, secret: Option<(
         other => return crate::printable(&format!("Approve `{other}` on this machine")),
     };
     let Some(e) = entry else { return format!("{verb} a change to this machine") };
+    change_text(verb, &e)
+}
+
+/// What the dialog says of a change: the broker's facts of it first, among them what of it makes a secret
+/// `without-asking` (the reason given for a change is its proposer's to word, and a program running as the
+/// person can propose one); then that reason, as theirs. Cut to what a dialog shows.
+fn change_text(verb: &str, e: &torq_broker::ledger::Entry) -> String {
     let by = e.body.data["caller"].as_str().unwrap_or(&e.body.actor);
     let files: Vec<&str> = e.body.data["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
     let shown = files.iter().take(3).copied().collect::<Vec<_>>().join(", ");
     let more = if files.len() > 3 { format!(" and {} more", files.len() - 3) } else { String::new() };
-    let what = format!("{verb} change #{} ({} tier), proposed by {by}, to {shown}{more}. It says: \"{}\"", e.body.seq, e.body.tier, e.body.reason);
+    let what = format!("{verb} change #{} ({} tier), proposed by {by}, to {shown}{more}. {}It says: \"{}\"", e.body.seq, e.body.tier, torq_wire::secrets::standing_said(&e.body.data), e.body.reason);
     crate::printable(&what).chars().take(400).collect()
 }
 
@@ -354,6 +373,13 @@ fn scheduled_by(state_dir: &Path, seq: u64) -> Option<String> {
     (e.body.kind == "apply_scheduled").then_some(e.body.approved_by).flatten()
 }
 
+/// The person whose agent made proposal `seq`, as the broker recorded it (`data.agent_for`): None for a
+/// person's proposal, or one that is not an agent's.
+fn agent_served(state_dir: &Path, seq: u64) -> Option<String> {
+    let e = Ledger::open(state_dir.join("ledger.jsonl")).get(seq).ok()?;
+    (e.body.kind == "proposal" && e.body.actor == "agent").then(|| e.body.data["agent_for"].as_str().map(String::from)).flatten()
+}
+
 /// The change `seq` is, if it is a `kind` entry: its tier and the files it touches.
 fn change(state_dir: &Path, seq: u64, kind: &str) -> Option<Change> {
     let e = Ledger::open(state_dir.join("ledger.jsonl")).get(seq).ok()?;
@@ -362,7 +388,7 @@ fn change(state_dir: &Path, seq: u64, kind: &str) -> Option<Change> {
     }
     let tier: Tier = serde_json::from_value(json!(e.body.tier)).ok()?;
     let files = e.body.data["files"].as_array()?.iter().filter_map(|f| f.as_str().map(String::from)).collect();
-    Some(Change { tier, files })
+    Some(Change { tier, files, standing: kind == "proposal" && e.body.data["standing"].as_array().is_some_and(|s| !s.is_empty()) })
 }
 
 /// One JSON line, no longer than the limit, all of it within the time: each read may wait only
@@ -488,5 +514,26 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change that makes a secret without-asking says so in the dialog, in the broker's words and before
+    /// the proposer's own, whatever those are and however long: they are cut, never the broker's.
+    #[test]
+    fn the_dialog_says_what_never_asks_before_the_proposers_reason() {
+        let entry = |data: serde_json::Value, reason: &str| -> torq_broker::ledger::Entry {
+            serde_json::from_value(json!({ "seq": 7, "ts": "2026-11-13T12:00:00Z", "actor": "user", "approved_by": null, "kind": "proposal", "tier": "user", "tainted": false, "reason": reason, "data": data, "prev_hash": "", "hash": "" })).unwrap()
+        };
+        let plain = change_text("Apply", &entry(json!({ "files": ["users/sam/secrets.json"], "caller": "sam" }), "Secret gh: one more host"));
+        assert_eq!(plain, "Apply change #7 (user tier), proposed by sam, to users/sam/secrets.json. It says: \"Secret gh: one more host\"");
+        let reason = format!("Secret gh: one more host{}", " and nothing else at all".repeat(40));
+        let said = change_text("Apply", &entry(json!({ "files": ["users/sam/secrets.json"], "caller": "sam", "standing": ["users/sam/secrets.json: gh"] }), &reason));
+        let (facts, theirs) = said.split_once("It says: ").expect("the proposer's words, after");
+        assert!(facts.contains("YOUR AGENT WILL USE secret gh (users/sam/secrets.json) WITHOUT ASKING YOU, WHATEVER IT HAS READ"), "{said}");
+        assert!(theirs.starts_with("\"Secret gh: one more host") && said.chars().count() == 400, "{said}");
     }
 }

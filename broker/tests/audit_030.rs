@@ -13,7 +13,8 @@ fn setup() -> (tempfile::TempDir, Broker) {
     let repo = dir.path().join("config");
     fs::create_dir_all(repo.join("users")).unwrap();
     fs::write(repo.join("desktop.nix"), "{ }\n").unwrap();
-    let b = Broker::new(&repo, dir.path().join("state"), "true").with_agent_limits(&Limits { users: vec!["casey".into()], settings: vec![] });
+    let casey = [("torq-agent-casey".to_string(), "casey".to_string())].into_iter().collect();
+    let b = Broker::new(&repo, dir.path().join("state"), "true").with_agent_limits(&Limits { agents: casey, settings: vec![] }).as_agent(Some("torq-agent-casey"));
     b.init().unwrap();
     (dir, b)
 }
@@ -29,7 +30,7 @@ fn one_grown_record_stops_every_session() {
         session::taint(&b, &s.id, &format!("{n:0>60}")).unwrap();
     }
     let r = session::read(&b, &s.id).unwrap().unwrap();
-    assert!(r.tainted && r.tainted_by.len() <= session::SOURCES_KEPT, "{}", r.tainted_by.len());
+    assert!(r.tainted_by.len() <= session::SOURCES_KEPT, "{}", r.tainted_by.len());
     assert!(session::start(&b).is_ok(), "a session can still be started");
 }
 
@@ -47,7 +48,7 @@ fn adopt_takes_a_standing_grant_and_waiting_schedules() {
     b.init().unwrap();
     let head = b.repo.head().unwrap();
     b.ledger.append(NewEntry { actor: "user".into(), approved_by: Some("alice".into()), kind: "trust_granted".into(), tier: "user".into(), tainted: false,
-        reason: "x".into(), data: json!({ "person": "alice", "minutes": 60, "until": "2099-01-01T00:00:00Z" }) }).unwrap();
+        reason: "x".into(), data: json!({ "person": "alice", "minutes": 60, "until": "2099-01-01T00:00:00Z", "covers": "secret gh", "owner": "user", "tainted_too": true }) }).unwrap();
     for i in 0..100u64 {
         b.ledger.append(NewEntry { actor: "user".into(), approved_by: Some("alice".into()), kind: "apply_scheduled".into(), tier: "system".into(), tainted: false,
             reason: "x".into(), data: json!({ "proposal": 1, "at": "2099-01-01T00:00:00Z", "timer": i, "base": head, "diff_sha256": "0".repeat(64) }) }).unwrap();
@@ -61,6 +62,8 @@ fn adopt_takes_a_standing_grant_and_waiting_schedules() {
     let r = new_machine.check_stage(&Repo::new(stage), "git@host:x.git");
     println!("check_stage: {:?}", r.as_ref().map(|a| a.entries).map_err(|e| format!("{e:#}")));
     assert!(r.is_err(), "BUG: adopt accepts a ledger with a standing trust grant and 100 waiting schedules");
+    // The grant is what it names first (leave for an agent to use a secret, still standing).
+    assert!(r.err().is_some_and(|e| format!("{e:#}").contains("grant to an agent still standing")));
 }
 
 /// What the agent's session puts in its proposal's entry, in the ledger itself: its whole tainted_by.

@@ -19,12 +19,16 @@ pkgs.testers.runNixOSTest {
     users.users.dev.hashedPasswordFile = lib.mkForce null;
     users.users.dev.hashedPassword = devHash;
     users.users.sam = { isNormalUser = true; hashedPasswordFile = lib.mkForce null; hashedPassword = samHash; };
-    # The agent's account comes from modules/agent.nix (ADR-041); it may propose any person's
-    # packages here, so that what this test checks is the socket's rules, not the agent's list.
-    torq.agent.mayPropose.users = [ "dev" "sam" "torq-agent" ];
+    # The agents' accounts come from modules/agent.nix (ADR-041, ADR-051 3): dev's and sam's, so that
+    # what this test checks is the socket's rules, not the agents' lists.
+    torq.agent.people = [ "dev" "sam" ];
     # A rebuild that says a lot, as a real one does: every apply's answer and exit must still come
     # through a burst of the build's output (the third review of ADR-040).
     torq.broker.rebuildCommand = "seq 1 6000 >&2";
+    # The check of an agent's proposal (ADR-056) puts a copy of the config repo in the store. A test VM's store
+    # has under half a gigabyte to write in, less than `min-free` (1 GiB), so Nix would collect garbage before
+    # each copy and never get there: 40 seconds a time (measured), longer than this test waits for an answer.
+    nix.settings.min-free = 0;
     # socat speaks to the socket; jq reads the answers; tmux is a terminal to type a password at.
     environment.systemPackages = [ pkgs.socat pkgs.jq pkgs.tmux pkgs.pam pkgs.python3Minimal ];
     # su asks at a terminal: the password typed into one, as dev (the su check, below).
@@ -81,7 +85,7 @@ pkgs.testers.runNixOSTest {
     with subtest("the socket is anyone's to reach; what each may do is decided inside"):
         machine.succeed("test \"$(stat -c %a /run/torq/broker.sock)\" = 666")
         # Reading is open to every account, the agent's included (no sudo, nothing secret).
-        for who in ["dev", "sam", "torq-agent"]:
+        for who in ["dev", "sam", "torq-agent-dev"]:
             code, v = answer(ask(who, {"args": ["--json", "verify"]}))
             assert code == 0 and v["entries"] == 1, (who, code, v)
         # Root runs the broker itself: not through the socket.
@@ -89,7 +93,7 @@ pkgs.testers.runNixOSTest {
         assert code == 1 and "root runs torq-broker itself" in v["error"], v
 
     with subtest("no caller names itself, a file, or the broker's settings"):
-        for args in [["--json", "apply", "2", "--approved-by=dev"], ["--json", "propose", "--actor", "user"],
+        for args in [["--json", "apply", "2", "--approved-by=dev"], ["--json", "propose", "--actor", "user"], ["--json", "propose", "--agent=torq-agent-sam"],
                      ["--json", "propose", "--diff=/etc/shadow"], ["--json", "password", "--user", "sam", "--hash-file", "/etc/shadow"],
                      ["--json", "--rebuild-cmd=touch /tmp/pwned", "status"], ["--json", "--state-dir=/tmp/x", "log"]]:
             code, v = answer(ask("dev", {"args": args}))
@@ -161,7 +165,8 @@ pkgs.testers.runNixOSTest {
         assert code == 77, (code, v)
         code, v = secret("sam", "show", "gh", "sam", password="Sam-sock-7742")
         assert code == 0 and v["value"] == "sam-token-1", (code, v)
-        for who, pw in [("dev", "Torq-sock-2210"), ("torq-agent", None)]:
+        # (The agent is sam's own: the nearest to the secret, and still not its owner.)
+        for who, pw in [("dev", "Torq-sock-2210"), ("torq-agent-sam", None)]:
             for cmd in ["set", "show"]:
                 code, v = secret(who, cmd, "gh", "sam", key="other", password=pw)
                 assert code == 1, (who, cmd, code, v)
@@ -171,15 +176,16 @@ pkgs.testers.runNixOSTest {
         assert code == 77, (code, v)
         code, v = secret("dev", "set", "ci", key="ci-token-2", password="Torq-sock-2210")
         assert code == 0 and v["tier"] == "system", (code, v)
-        for who in ["sam", "torq-agent"]:
+        # (dev's agent: an administrator's agent is no administrator.)
+        for who in ["sam", "torq-agent-dev"]:
             for cmd in ["set", "show", "delete"]:
                 code, v = secret(who, cmd, "ci", key="x")
                 assert code == 1, (who, cmd, code, v)
         # The agent sees which secrets there are, never a value, nor the store.
-        code, v = answer(ask("torq-agent", {"args": ["--json", "secrets"]}))
+        code, v = answer(ask("torq-agent-sam", {"args": ["--json", "secrets"]}))
         assert code == 0 and {"owner": "system", "name": "ci"} in v and {"owner": {"person": "sam"}, "name": "gh"} in v, (code, v)
-        machine.fail(f"su -s /bin/sh torq-agent -c 'ls {store}'")
-        machine.fail(f"su -s /bin/sh torq-agent -c 'cat {f}'")
+        machine.fail(f"su -s /bin/sh torq-agent-sam -c 'ls {store}'")
+        machine.fail(f"su -s /bin/sh torq-agent-sam -c 'cat {f}'")
         # Deleted: their own by them; anyone's by an administrator, with their password.
         code, v = secret("sam", "set", "old", "sam", key="old-3")
         assert code == 0, (code, v)
@@ -218,10 +224,10 @@ pkgs.testers.runNixOSTest {
         sysrules = "--- /dev/null\n+++ b/secrets/system.json\n@@ -0,0 +1 @@\n+{\"ci\": {\"kind\": \"token\", \"https\": {\"hosts\": [\"localhost\"]}}}\n"
         code, v = answer(ask("dev", {"args": ["--json", "propose", f"--base={head()}", "--reason=bad"], "diff": sysrules}))
         assert code == 1 and "secrets/system.json" in v["error"], (code, v)
-        # The agent proposes neither file, even for a person whose packages it may propose.
+        # The agent proposes neither file, even for the person whose packages it may propose (sam's own).
         for diff in [changed("users/sam/secrets.json", good.replace('"api.github.com"', '"api.github.com", "evil.example.com"')),
                      sysrules.replace("localhost", "api.github.com")]:
-            code, v = answer(ask("torq-agent", {"args": ["--json", "propose", f"--base={head()}", "--reason=wider"], "diff": diff}))
+            code, v = answer(ask("torq-agent-sam", {"args": ["--json", "propose", f"--base={head()}", "--reason=wider"], "diff": diff}))
             assert code == 1, (code, v)
 
     with subtest("a refused or busy request is an answer, not a failed unit: a switch must not fail for one"):
@@ -271,7 +277,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("guessing stops: five wrong, locked, even with the right one"):
         # Someone else's folder: an administrator's password.
-        p = propose("dev", own_diff("torq-agent"), "for the agent's folder, by dev")
+        p = propose("dev", own_diff("torq-agent-dev"), "for the agent's folder, by dev")
         for _ in range(5):
             code, _v = answer(ask("dev", {"args": ["--json", "apply", str(p["seq"])], "password": "guess"}))
             assert code == 77
@@ -311,10 +317,12 @@ pkgs.testers.runNixOSTest {
         machine.sleep(10)
 
     with subtest("the agent proposes, and can do nothing else"):
-        p = propose("torq-agent", own_diff("dev"), "the agent suggests hello")
-        assert p["actor"] == "agent" and p["data"]["caller"] == "torq-agent", p
+        p = propose("torq-agent-dev", own_diff("dev"), "the agent suggests hello")
+        assert p["actor"] == "agent" and p["data"]["caller"] == "torq-agent-dev" and p["data"]["agent"] == "torq-agent-dev", p
+        # Checked first (ADR-056): this stub repo evaluates neither as it is nor changed, so recorded as not checked.
+        assert p["data"]["check"]["result"] == "not checked" and p["data"]["check"]["why"] == "the check could not be made on this machine right now", p
         for args in [["apply", str(p["seq"])], ["revert", "3"], ["confirm"], ["reconcile"], ["repair"], ["password", "--user", "dev"]]:
-            code, v = answer(ask("torq-agent", {"args": ["--json"] + args, "password": "Torq-sock-2210", "hash": "$6$x$y"}))
+            code, v = answer(ask("torq-agent-dev", {"args": ["--json"] + args, "password": "Torq-sock-2210", "hash": "$6$x$y"}))
             assert code == 1 and "the agent proposes; a person applies" in v["error"], (args, code, v)
         # The machine's own commands are not on the socket for anyone.
         for args in [["init"], ["setup"], ["expire-confirm"], ["serve"]]:

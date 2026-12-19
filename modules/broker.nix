@@ -2,6 +2,9 @@
 
 let
   cfg = config.torq.broker;
+  # The checker's account's shell (ADR-056): none. By its path in the store, so that it is this whatever
+  # the system's own programs are.
+  checkShell = "${pkgs.shadow}/bin/nologin";
   # Read only, and root's alone: what a snapshot holds is every person's files as they were, and
   # keeping it from them is what lets it outlast what they, or a process of theirs, deletes.
   snapshot = pkgs.writeShellApplication {
@@ -115,7 +118,10 @@ in
         What the broker runs after each commit: `{flake}` is the config repo at the commit just made
         (`git+file://…?rev=…`: that commit, never the working tree), `{repo}` its path.
         Part of the broker's fixed settings (/etc/torq/broker.json): a root broker refuses any other
-        command from its caller. Tests set it to `true`.
+        command from its caller. Tests set it to `true`. If it fails because Nix found its own cache
+        damaged, the broker removes the cache and runs it once more unless the running system or the
+        system profile moved meanwhile; a command of your own that does something else before it
+        builds must be safe to run twice.
       '';
     };
     # `commit confirmed` (ADR-016). Fixed settings too; overridden only by tests. See
@@ -185,6 +191,43 @@ in
       default = "systemctl stop torq-commit-at-{id}.timer";
       description = "Stop a cancelled `commit at`'s timer (the cancel itself is in the ledger, which its run reads).";
     };
+    # The check of an agent's proposal (ADR-056; broker/src/check.rs, the same as config.rs `CHECK`):
+    # torqcli's checker on the tree the broker's vetting made, as the locked account torq-check, in a
+    # unit of its own that has the store, the Nix daemon's socket and nothing else. Fixed settings too.
+    checkCommand = lib.mkOption {
+      type = lib.types.str;
+      default = lib.concatStringsSep " " [
+        # One left over by a broker that died is stopped first (only the holder of the broker's check lock gets here).
+        "systemctl stop torq-check.service >/dev/null 2>&1; systemctl reset-failed torq-check.service >/dev/null 2>&1;"
+        "exec systemd-run --collect --no-ask-password --pipe --quiet --wait --service-type=exec --unit=torq-check"
+        # No privilege, and no way to one.
+        "-p User=torq-check -p CapabilityBoundingSet= -p AmbientCapabilities= -p NoNewPrivileges=yes"
+        # What it sees: the system read-only, no home, no devices, a /tmp of its own, no shared memory,
+        # no credentials, not the broker's socket. No wider than what an agent's account reads.
+        "-p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateIPC=yes"
+        "-p UMask=0077 -p InaccessiblePaths=-/run/credentials -p InaccessiblePaths=-/run/torq -p InaccessiblePaths=/dev/shm"
+        # No network: only Unix sockets, which is the Nix daemon's.
+        "-p PrivateNetwork=yes -p RestrictAddressFamilies=AF_UNIX -p ProtectProc=invisible"
+        "-p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes"
+        "-p ProtectClock=yes -p ProtectHostname=yes -p RestrictNamespaces=yes -p RestrictRealtime=yes -p RestrictSUIDSGID=yes"
+        "-p LockPersonality=yes -p MemoryDenyWriteExecute=yes -p SystemCallArchitectures=native -p SystemCallFilter=@system-service"
+        # Bounded: memory, tasks, time; and out of everyone's way.
+        "-p MemoryMax=3G -p MemorySwapMax=0 -p TasksMax=64 -p RuntimeMaxSec=300 -p Nice=19 -p IOSchedulingClass=idle -p LimitCORE=0"
+        "--setenv=HOME=/tmp/home --setenv=XDG_CACHE_HOME=/tmp/cache --setenv=XDG_STATE_HOME=/tmp/state --setenv=LANG=C.UTF-8"
+        "--setenv=PATH=${lib.makeBinPath [ config.nix.package pkgs.gitMinimal pkgs.gnutar ]}"
+        # The daemon fetches nothing for it. (Not allow-import-from-derivation = false: TorqOS's own
+        # modules/host.nix reads tzdata while it evaluates.)
+        "'--setenv=NIX_CONFIG=substitute = false'"
+        "${lib.getExe' config.torq.cli.package "torq"} --check-tree {tree}"
+      ];
+      defaultText = lib.literalMD "`torq --check-tree {tree}` as `torq-check`, in the transient unit `torq-check` (broker/src/config.rs `CHECK`)";
+      description = ''
+        What the broker runs to check an agent's proposal before it records it (ADR-056): `{tree}` is
+        the id of the git tree the change leaves, the only thing passed. Its standard output is one line
+        of JSON, `{"ok":true,"warnings":[…]}` or `{"ok":false,"why":"…"}`; anything else, or nothing in
+        time, and the proposal is recorded as not checked. Its exit status is not read.
+      '';
+    };
     guardEtcNixos = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -203,6 +246,25 @@ in
   config = lib.mkIf cfg.enable {
 
     environment.systemPackages = [ cfg.package ];
+
+    # The checker's account (ADR-056): what an agent's proposal is evaluated as. It owns nothing, is in
+    # no group but its own, has no home, no shell, no password and no SSH key, and nothing runs as it but
+    # the broker's check (`checkCommand`). Each of these is set here, as the agents' accounts are
+    # (modules/agent.nix), not left to what NixOS gives a system account, and asserted below. It is the
+    # one account besides root and the administrators that may talk to the Nix daemon (an evaluation
+    # needs it): allowed, never trusted. The agents' accounts stay out (modules/base.nix;
+    # tests/agent-check.nix holds both).
+    users.users.torq-check = {
+      isSystemUser = true;
+      group = "torq-check";
+      description = "TorqOS checker of what an agent proposes";
+      hashedPassword = "!";
+      shell = checkShell;
+      home = "/var/empty";
+      createHome = false;
+    };
+    users.groups.torq-check = { };
+    nix.settings.allowed-users = [ "torq-check" ];
 
     systemd.tmpfiles.rules = [
       "d /var/lib/torq 0755 root root -"
@@ -329,13 +391,15 @@ in
         home = "/root";
         # The only accounts whose password the broker sets (modules/accounts.nix).
         people = config.torq.accounts.people;
-        # What the agent may propose (ADR-041, modules/agent.nix).
-        agent = { inherit (config.torq.agent.mayPropose) users settings; };
+        # Each agent account and the person it serves (ADR-051 3), and what every agent may propose.
+        agent = { inherit (config.torq.agent) agents; inherit (config.torq.agent.mayPropose) settings; };
         # The config repo's remote (ADR-036): none, or an SSH URL.
         remote = config.torq.remote.url;
         # The backups the configuration declares, each with its restic (ADR-038, modules/backup.nix).
         backups = cfg.backups;
         restore = cfg.backupRestoreCommand;
+        # What checks an agent's proposal (ADR-056).
+        check = cfg.checkCommand;
       };
      }
 
@@ -394,6 +458,21 @@ in
     '';
     system.activationScripts.etc.deps = lib.mkIf cfg.guardEtcNixos [ "torq-guard-etc-nixos" ];
     assertions = lib.mkMerge [ [{
+      # The checker's account (ADR-056) is what it is said to be, whatever else the configuration says of
+      # it: each line is one way it could become more (tests/agent-assertions.nix has each).
+      assertion = let u = config.users.users.torq-check; trusted = config.nix.settings.trusted-users; in
+        u.isSystemUser && !u.isNormalUser && u.group == "torq-check" && u.extraGroups == [ ]
+        && lib.all (g: !(builtins.elem "torq-check" g.members)) (lib.attrValues config.users.groups)
+        # Never one the Nix daemon trusts: by its name, by its group, or as everyone.
+        && lib.all (t: !(builtins.elem t trusted)) [ "torq-check" "@torq-check" "*" ]
+        # No password: locked, and none of the other ways NixOS takes one (they come before `hashedPassword`).
+        && u.hashedPassword == "!" && u.password == null && u.hashedPasswordFile == null
+        && u.initialPassword == null && u.initialHashedPassword == null
+        # No shell, no home, no SSH key.
+        && u.shell == checkShell && u.home == "/var/empty" && !u.createHome
+        && u.openssh.authorizedKeys.keys == [ ] && u.openssh.authorizedKeys.keyFiles == [ ];
+      message = "users.users.torq-check: the account an agent's proposal is checked as (ADR-056) is a system account in its own group and no other, with no password, no shell, no home and no SSH key, and never one the Nix daemon trusts (nix.settings.trusted-users names neither it, nor its group, nor `*`): what it is given to evaluate is an agent's.";
+    } {
       assertion = !config.torq.snapshots.enable || (lib.all (m: (config.fileSystems.${m}.fsType or "") == "btrfs") [ "/home" "/var/lib" "/.snapshots" ] && config.fileSystems ? "/var/lib/torq" && config.fileSystems."/var/lib/torq".device != config.fileSystems."/var/lib".device);
       message = "torq.snapshots: /home, /var/lib and /.snapshots must each be a btrfs subvolume, and /var/lib/torq a file system of its own: otherwise every snapshot of /var/lib would hold the ledger and the password hashes, and filling the disk would leave the record no room. Without that layout, set torq.snapshots.enable = false.";
     }] (lib.mkIf cfg.guardEtcNixos [{
@@ -507,8 +586,12 @@ in
     # A commit confirmed still waiting at boot was not confirmed before the machine restarted: its
     # timer was transient and is gone, and the boot default was never changed, so this boot already
     # runs the system before it. Put the config back to match and ledger the rollback. Nothing
-    # waiting: nothing to do. A switch that first adds this unit starts it too; the broker only rolls
+    # waiting: no rollback. A switch that first adds this unit starts it too; the broker only rolls
     # back if the boot ID differs from the one recorded with the change, i.e. after a real restart.
+    # Before that, as every operation that changes the machine does, it reconciles: an apply or revert
+    # that a power cut interrupted is mended here, with nobody there (the config reset to the last
+    # ledgered commit and rebuilt, ledgered `interrupted`, `reconciled_by: broker`; ADR-010, amended
+    # 2026-11-15; `tests/nix-cache.nix`). It only restores what the ledger says; nothing new is applied.
     systemd.services.torq-confirm-boot = {
       description = "Roll back a TorqOS commit confirmed that was not confirmed before a restart";
       after = [ "torq-broker-init.service" ];

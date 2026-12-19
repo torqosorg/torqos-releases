@@ -9,9 +9,6 @@ use crate::tree::Schema;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
-/// The agent's account (ADR-041, modules/agent.nix): its commit proposes and stops.
-const AGENT: &str = "torq-agent";
-
 /// What the session needs from the machine: evaluation and the broker.
 pub trait Machine {
     /// `commit check`: the configuration at commit `base`, with these tree files changed (None:
@@ -101,6 +98,11 @@ pub trait Machine {
     fn secret_value(&self, name: &str, user: Option<&str>, act: &crate::secrets::Act, me: &str) -> Result<String>;
     /// The secrets that have a value, as the broker lists them: never a value.
     fn secrets_kept(&self) -> Result<Vec<crate::secrets::Kept>>;
+    /// A grant of secret uses to your agent, its end, or your answer to a use that waits: the broker's to take
+    /// (a grant asks your password), and what it said.
+    fn secret_approval(&self, a: &crate::secrets::Approval) -> Result<String>;
+    /// `show system secrets waiting` (your agent's uses that wait for you) or `allowed` (the grants that hold).
+    fn secret_approvals(&self, waiting: bool) -> Result<String>;
     /// `host`'s keys as the person running this knows them (their known_hosts, port 22), as `<host> <type> <key>`
     /// lines; none: they have not connected to it and checked it.
     fn known_host_keys(&self, host: &str) -> Result<Vec<String>>;
@@ -112,11 +114,12 @@ pub trait Machine {
     fn fetch_incoming(&self) -> Result<Option<String>>;
     /// `request system apply <n>`: show proposal <n>, ask, apply it (as `me`).
     fn apply_proposal(&self, seq: u64, me: &str) -> Result<String>;
-    /// `request system agent trust <minutes>`: the agent's untainted proposals in `me`'s own folder
-    /// apply without asking, for that long (ADR-042, 7; it asks their password). `revoke`: end it.
-    fn trust(&self, minutes: Option<u32>) -> Result<String>;
-    /// Propose `diff` against `base` and stop there (the agent's commit, ADR-041): the proposal's number, and the change it became if a person's trust applied it at once (ADR-042, 7).
-    fn propose(&self, diff: &str, base: &str, reason: &str) -> Result<(u64, Option<u64>)>;
+    /// `request system decline <n>`: turn a waiting proposal down (ADR-051, amended), after showing it and
+    /// asking; never applied after. Who may is the broker's gate (an administrator's password for another's).
+    fn decline_proposal(&self, seq: u64, me: &str) -> Result<String>;
+    /// Propose `diff` against `base` and stop there (the agent's commit, ADR-041): the proposal's number,
+    /// and what the broker's check of it found (ADR-056).
+    fn propose(&self, diff: &str, base: &str, reason: &str) -> Result<Proposed>;
     /// The running machine: its versions, uptime, interfaces and disks (facts.rs).
     fn facts(&self) -> Result<crate::facts::Facts>;
     /// `request system revert <change>`: undo that one change (a new change forward), asked as a
@@ -131,9 +134,9 @@ pub trait Machine {
     /// `set system software torq source`: the `flake.lock` that locking `torq` (with `all`, every
     /// input) makes, from the configuration at commit `base` with its flake.nix as `flake_nix`.
     fn lock_with(&self, base: &str, flake_nix: &str, all: bool) -> Result<String>;
-    /// Where this machine's releases are (/etc/torq/releases.json, modules/releases.nix): a flake
-    /// reference, `git+https://…?ref=stable`.
-    fn releases(&self) -> Result<String>;
+    /// Where this machine's releases are (/etc/torq/releases.json, modules/releases.nix): their flake reference
+    /// now (`git+https://…?ref=stable`), and their earlier addresses (torq_wire::releases).
+    fn releases(&self) -> Result<torq_wire::releases::Releases>;
     /// Whether commit `rev` of the releases (`repo`) is signed by the release key (release.rs): what
     /// git says of its signature and the version of TorqOS it holds, or why it is refused.
     fn check_release(&self, repo: &str, rev: &str) -> Result<crate::release::Signed>;
@@ -183,6 +186,15 @@ impl Answer {
             Answer::NobodyToAsk => bail!("not {not_done}: this needs a person to approve it at a terminal"),
         }
     }
+
+    /// For a deletion that cannot be undone and changes nothing of the system: a person at a terminal is asked
+    /// and their no stops it; a script, with no one to ask, typed the very command and is not refused.
+    pub fn unless_no(self, not_done: &str) -> Option<String> {
+        match self {
+            Answer::No => Some(format!("Not {not_done}.\n")),
+            Answer::Yes | Answer::NobodyToAsk => None,
+        }
+    }
 }
 
 /// Where the notice of changes not yet committed is said (Session::pending_note).
@@ -206,6 +218,44 @@ pub enum Pending {
 pub struct SshFacts {
     pub state: Ssh,
     pub admits: serde_json::Value,
+}
+
+/// How many package names an agent's search shows.
+const NAMES_SHOWN: usize = 60;
+
+/// `show packages <words>` for an agent: the names in `packages` (this machine's nixpkgs, as torqcli has
+/// them) that hold every word, the closest first; said to be names only.
+fn names_found(packages: &std::collections::BTreeSet<String>, terms: &[String]) -> String {
+    let words: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+    let mut found: Vec<&String> = packages.iter().filter(|n| words.iter().all(|w| n.to_lowercase().contains(w.as_str()))).collect();
+    // The name itself, then names that begin with the words, then the rest, each by name.
+    found.sort_by_key(|n| {
+        let n = n.to_lowercase();
+        (!(words.len() == 1 && n == words[0]), !words.iter().all(|w| n.starts_with(w.as_str())))
+    });
+    if found.is_empty() {
+        return format!("No package of this machine has {} in its name. (By name only: an agent's account cannot search the descriptions.)\n", crate::history::one_line(&terms.join(" "), 80));
+    }
+    let more = if found.len() > NAMES_SHOWN { format!("… and {} more: add a word.\n", found.len() - NAMES_SHOWN) } else { String::new() };
+    let names: String = found.iter().take(NAMES_SHOWN).map(|n| format!("  {}\n", crate::history::one_line(n, 80))).collect();
+    format!("By name only (an agent's account cannot search the descriptions):\n{names}{more}")
+}
+
+/// An agent's proposal as the broker recorded it (`Machine::propose`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Proposed {
+    pub seq: u64,
+    /// What the broker's check of it found (ADR-056); None: the broker said nothing of a check.
+    pub check: Option<ProposalCheck>,
+}
+
+/// The broker's check of a proposal, as its entry has it (`data.check`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProposalCheck {
+    /// The configuration evaluates with the change; its warnings.
+    Valid(Vec<String>),
+    /// It could not be checked, and why, in the broker's words.
+    NotChecked(String),
 }
 
 /// What one evaluation of a changed configuration says (`Machine::evaluate`).
@@ -432,6 +482,9 @@ pub fn words(line: &str) -> Result<Vec<String>> {
                     word(&mut out, std::mem::take(&mut cur))?;
                     any = false;
                 }
+                if in_list(&out) {
+                    bail!("a | inside [ ] is a value: quote it (\"|\")");
+                }
                 out.push("|".into());
             }
             c => {
@@ -451,9 +504,33 @@ pub fn words(line: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// A word from the text (not a pipe): a quoted `"|"` alone would read as one, so it is refused.
+/// Where the line's first pipe is: a `|` word outside a list's brackets. A list value that is exactly
+/// `|` is written inside them (`set … [ "|" ]`), because a word does not say whether it was quoted.
+/// Only a `set` or `delete` line (after `top`, if it has one) has lists: elsewhere a `[` is text
+/// (`help "[" | grep x`) and a pipe after it is a pipe.
+pub fn pipe_at(w: &[String]) -> Option<usize> {
+    let lists = matches!(w.iter().find(|x| *x != "top").map(String::as_str), Some("set" | "delete"));
+    let mut open = false;
+    for (i, x) in w.iter().enumerate() {
+        match x.as_str() {
+            "[" if lists && !open => open = true,
+            "]" => open = false,
+            "|" if !open => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the words so far end inside a list's brackets (and no pipe came before them).
+fn in_list(w: &[String]) -> bool {
+    pipe_at(&[w, &["|".to_string()]].concat()).is_none()
+}
+
+/// A word from the text (not a pipe): a quoted `"|"` alone would read as one, so it is refused
+/// except inside a list's brackets, where `pipe_at` does not read it as one.
 fn word(out: &mut Vec<String>, w: String) -> Result<()> {
-    if w == "|" {
+    if w == "|" && !in_list(out) {
         bail!("\"|\" alone cannot be a word: it would read as a pipe");
     }
     out.push(w);
@@ -680,7 +757,7 @@ impl<'a> Session<'a> {
                 }
                 Ok(out)
             }
-            Op::ShowCommits { .. } | Op::ShowRollback { .. } | Op::ShowAlarms { .. } | Op::ShowServices | Op::ShowPackages { .. } | Op::ShowLedger { .. } | Op::ShowVersion | Op::ShowUptime | Op::ShowInterfaces { .. } | Op::ShowStorage | Op::ShowUsers | Op::ShowProposals | Op::ShowSnapshots | Op::ShowBackups | Op::ShowSecrets | Op::ShowRemote | Op::ShowDesktop => {
+            Op::ShowCommits { .. } | Op::ShowRollback { .. } | Op::ShowAlarms { .. } | Op::ShowServices | Op::ShowPackages { .. } | Op::ShowLedger { .. } | Op::ShowVersion | Op::ShowUptime | Op::ShowInterfaces { .. } | Op::ShowStorage | Op::ShowUsers | Op::ShowProposals | Op::ShowSnapshots | Op::ShowBackups | Op::ShowSecrets | Op::ShowSecretsAllowed | Op::ShowSecretsWaiting | Op::ShowAgentActivity(_) | Op::ShowAgent | Op::ShowAgentSessions | Op::ShowRemote | Op::ShowDesktop => {
                 self.show_operational(op)
             }
             Op::ClearCommit => self.clear_commit(),
@@ -747,8 +824,9 @@ impl<'a> Session<'a> {
                 let full = self.here(&words);
                 let mut d = self.candidate_data()?;
                 let was = d.source.clone();
+                let replaces = self.whole().replaced_default(&d, &full);
                 self.whole().set(&mut d, &full)?;
-                let note = self.rules_note(&d);
+                let note = format!("{}{}", replaces.map(|r| self.noted(&r)).unwrap_or_default(), self.rules_note(&d));
                 if d.source != was {
                     // A new source is locked now, in the candidate: what `commit` installs is shown first.
                     let shown = self.lock_source(d.source.as_deref().unwrap_or_default(), false)?;
@@ -771,14 +849,16 @@ impl<'a> Session<'a> {
                     }
                 }
                 let mut d = self.candidate_data()?;
+                let was = d.settings.clone();
                 let done = self.whole().delete(&mut d, &full)?;
                 if done == crate::whole::Deleted::NotFound {
                     return Ok(self.noted(&format!("nothing deleted: {} is not set", if full.is_empty() { "anything".to_string() } else { full.join(" ") })));
                 }
+                let moved = crate::settings::renumbered(&self.tree, &was, &d.settings, &full).map(|m| self.noted(&m)).unwrap_or_default();
                 let note = self.rules_note(&d);
                 self.put_data(d)?;
                 self.save()?;
-                Ok(note)
+                Ok(format!("{moved}{note}"))
             }
             Op::ShowCandidate { path, display } => {
                 let d = self.candidate_data()?;
@@ -892,6 +972,7 @@ impl<'a> Session<'a> {
             // Nothing set at a place: said, not an empty answer.
             None => w.show(d, path).map(|out| if out.is_empty() && !path.is_empty() { format!("Nothing is set at {}.\n", path.join(" ")) } else { out }),
             Some(Display::Set) => w.display_set(d, path),
+            Some(Display::Defaults) => w.display_defaults(d, path),
             Some(Display::Detail) => {
                 let mut out = w.show(d, path)?;
                 out.push_str(&format!("## {origin}\n"));
@@ -1087,6 +1168,11 @@ impl<'a> Session<'a> {
             Op::ShowSnapshots => self.machine.snapshots(),
             Op::ShowBackups => self.machine.backups(),
             Op::ShowSecrets => crate::secrets::shown(&self.repo, &self.machine.secrets_kept()?),
+            Op::ShowSecretsAllowed => self.machine.secret_approvals(false),
+            Op::ShowSecretsWaiting => self.machine.secret_approvals(true),
+            Op::ShowAgentActivity(view) => crate::agent::activity::shown(&self.me, &view),
+            Op::ShowAgent => Ok(crate::agent::setup::shown(&crate::agent::setup::setup()?)),
+            Op::ShowAgentSessions => Ok(crate::agent::sessions::shown(&crate::agent::client::Client::mine()?.sessions()?, crate::agent::setup::sessions_max())),
             Op::ShowRemote => self.machine.remote(),
             Op::ShowDesktop => Ok(crate::desktop::shown(&crate::desktop::status(&self.repo, &self.me, &crate::desktop::Paths::of_home()?)?)),
             Op::ShowServices => {
@@ -1127,6 +1213,11 @@ impl<'a> Session<'a> {
                 Ok(out)
             }
             Op::ShowPackages { terms } => {
+                // The search asks the Nix daemon, which refuses an agent's account (ADR-056): an agent is
+                // given what torqcli itself knows, the names of this machine's nixpkgs, and told so.
+                if crate::agent::is_agent(&self.me) {
+                    return Ok(names_found(&self.tree.packages, &terms));
+                }
                 // What the configuration in effect installs, for everyone or for anyone.
                 let head = self.repo.head()?;
                 let active = self.configuration_of(&head)?;
@@ -1144,7 +1235,14 @@ impl<'a> Session<'a> {
             }
             Op::ShowVersion => {
                 let head = self.repo.head()?;
-                let software = self.software(&head)?.unwrap_or_else(|| "(its flake.lock names no inputs)".into());
+                // The number is the running system's own (its os-release), so a machine made from an image says
+                // it before any update; the lock's inputs give only dates (KNOWN-GAPS 6zzf).
+                let software = match (self.machine.running_version(), self.software(&head)?) {
+                    (Some(v), Some(inputs)) => format!("{v} ({inputs})"),
+                    (Some(v), None) => format!("{v} (its flake.lock names no inputs)"),
+                    (None, Some(inputs)) => inputs,
+                    (None, None) => "(its flake.lock names no inputs)".into(),
+                };
                 Ok(crate::facts::version(&self.machine.facts()?, &software, &self.ui()))
             }
             Op::ShowUptime => {
@@ -1223,10 +1321,11 @@ impl<'a> Session<'a> {
             let rows: Vec<(String, String)> = crate::grammar::first_words(self.mode).into_iter().map(|(w, h)| (w.to_string(), h.to_string())).collect();
             let how = if self.mode == Mode::Operational { "`configure` edits the configuration" } else { "`commit` makes the candidate the machine's configuration; `exit` leaves" };
             return format!(
-                "{}\nCommands:\n{}\n{}\n",
+                "{}\nCommands:\n{}\n{}\n{}\n",
                 crate::ui::hang("", &format!("torqcli, TorqOS's command line, in {} ({how}).", mode_name(self.mode)), Some(fit), fit),
                 crate::complete::table(&rows, fit),
                 crate::ui::hang("", "Anywhere: `?` lists what may come next, with what each is; Tab completes a word; a word may be shortened while it is the only one it could be (`sh sys al`). `help <command>` explains a command; `help <word>` searches the commands and settings.", Some(fit), fit),
+                crate::ui::hang("", "Your agent: `show system agent` here; `torq ask \"<question>\"` at your shell.", Some(fit), fit),
             );
         }
         if let Some((line, help, next)) = crate::grammar::describe(self.mode, topic) {
@@ -1317,6 +1416,13 @@ impl<'a> Session<'a> {
                 if !kept && !ruled {
                     bail!("there is no secret {name}{}", user.map(|u| format!(" of {u}'s")).unwrap_or_default());
                 }
+                // What cannot be undone is asked first (the review of 2026-12-18): a value deleted is gone.
+                if kept {
+                    let whose = user.map(|u| format!("{u}'s secret")).unwrap_or_else(|| "the secret".to_string());
+                    if let Some(stop) = self.machine.ask(&format!("Delete the value of {whose} {name}? It cannot be brought back. ")).unless_no("deleted") {
+                        return Ok(stop);
+                    }
+                }
                 // The rule first: a commit declined, or refused, leaves the value as it was too, and nothing half done.
                 let mut out = String::new();
                 if ruled && theirs {
@@ -1343,8 +1449,34 @@ impl<'a> Session<'a> {
             syntax::Request::Password { user } => self.machine.set_password(user.as_deref().unwrap_or(&self.me.clone())),
             syntax::Request::Revert { change } => self.machine.revert(change, &self.me),
             syntax::Request::Apply { proposal } => self.machine.apply_proposal(proposal, &self.me),
-            syntax::Request::Trust { minutes } => self.machine.trust(Some(minutes)),
-            syntax::Request::TrustRevoke => self.machine.trust(None),
+            syntax::Request::Decline { proposal } => self.machine.decline_proposal(proposal, &self.me),
+            // The person's own agent, on their own socket: no change to the system, nothing for the broker.
+            syntax::Request::AgentForget => {
+                if let Some(stop) = self.machine.ask("Forget this conversation? It cannot be brought back. ").unless_no("forgotten") {
+                    return Ok(stop);
+                }
+                crate::agent::client::Client::mine()?.forget()?;
+                Ok(format!("{}\n", crate::agent::FORGOTTEN))
+            }
+            syntax::Request::AgentNew => {
+                crate::agent::client::Client::mine()?.new_session()?;
+                Ok("A new conversation. Your next question starts it; `show system agent sessions` lists them.\n".to_string())
+            }
+            syntax::Request::AgentSelect { id } => {
+                let list = crate::agent::client::Client::mine()?.select(&id)?;
+                Ok(format!("You are now in conversation {}. `show system agent sessions` lists them.\n", list.current))
+            }
+            syntax::Request::AgentRename { id, title } => {
+                crate::agent::client::Client::mine()?.rename(&id, &title)?;
+                Ok(format!("Named \"{}\" (your words: the model keeps them).\n", title.trim()))
+            }
+            syntax::Request::AgentDelete { id } => {
+                if let Some(stop) = self.machine.ask(&format!("Delete conversation {id}? It cannot be brought back. ")).unless_no("deleted") {
+                    return Ok(stop);
+                }
+                let list = crate::agent::client::Client::mine()?.delete(&id)?;
+                Ok(format!("The conversation is deleted. You are now in conversation {}.\n", list.current))
+            }
             syntax::Request::RemoteKey => self.machine.remote_key(),
             syntax::Request::DesktopSave => {
                 let s = crate::app::sync_desktop(true)?;
@@ -1370,6 +1502,20 @@ impl<'a> Session<'a> {
             syntax::Request::SnapshotTake => self.machine.snapshot_take(&self.me),
             syntax::Request::BackupKey { name } => self.machine.backup_key(&name, &self.me),
             syntax::Request::Secret { name, user, act } => self.secret(&name, user.as_deref(), &act),
+            syntax::Request::SecretApproval(a) => {
+                use crate::secrets::Approval;
+                match &a {
+                    Approval::Grant { user: Some(u), .. } if *u != self.me => bail!("{u}'s secrets are theirs alone: you let your agent use your own, or a system secret it is named for"),
+                    Approval::Revoke { user: Some(u), .. } if *u != self.me => bail!("{u}'s grants are theirs to end: you end what you gave, of your own secret or of a system secret"),
+                    // No `user`: the system's secret, as every command of a secret reads. Where there is none of that
+                    // name and the person has one of their own, the line they meant is said.
+                    Approval::Grant { name: n, user: None, .. } | Approval::Revoke { name: Some(n), user: None } if !crate::secrets::read(&self.repo, &self.repo.head()?, None)?.contains_key(n) && crate::secrets::read(&self.repo, &self.repo.head()?, Some(&self.me))?.contains_key(n) => {
+                        bail!("the system has no secret {n}; you have one of your own by that name: request system secret {} user {}", a.line(), self.me)
+                    }
+                    _ => {}
+                }
+                self.machine.secret_approval(&a)
+            }
             syntax::Request::Restore { name, snapshot, path } => self.machine.restore_backup(&name, snapshot.as_deref(), &path, &self.me),
             syntax::Request::SnapshotDelete { change } => self.machine.snapshot_delete(change, &self.me),
             syntax::Request::Pull => self.pull(),
@@ -1417,6 +1563,12 @@ impl<'a> Session<'a> {
         if self.base_source()?.as_deref().is_some_and(crate::software::image_own) {
             return Ok(loaded);
         }
+        // So does the first update of a machine at the releases' earlier address (its source moves).
+        if let Some(old) = self.base_source()? {
+            if self.machine.releases()?.moved(&old).is_some() {
+                return Ok(loaded);
+            }
+        }
         let base = self.candidate()?.base.clone();
         if base != self.repo.head()? {
             return Ok(loaded);
@@ -1442,6 +1594,13 @@ impl<'a> Session<'a> {
     fn update(&mut self, all: bool) -> Result<String> {
         let base = self.candidate()?.base.clone();
         let source = self.base_source()?;
+        // The releases under an earlier name (a machine installed before they moved): the same releases, checked
+        // the same; the update moves the source to their name now, in the candidate, to read before commit
+        // (ADR-028, amended 2026-11-12).
+        let moving = match &source {
+            Some(old) => self.machine.releases()?.moved(old).map(|to| (old.clone(), to)),
+            None => None,
+        };
         // With a new source in the candidate, the update is of that source (its flake.nix as it will be).
         let new = match self.candidate()?.source.clone() {
             Some(url) if Some(&url) != source.as_ref() => {
@@ -1452,13 +1611,23 @@ impl<'a> Session<'a> {
             // An image's own TorqOS has no newer version: the first update moves the machine to the
             // releases (ADR-028), as `set system software torq source` would.
             _ if source.as_deref().is_some_and(crate::software::image_own) => {
-                let releases = self.machine.releases()?;
+                let releases = self.machine.releases()?.url;
                 let mut d = self.candidate_data()?;
                 d.source = Some(releases.clone());
                 let shown = self.lock_source(&releases, all)?;
                 self.put_data(d)?;
                 self.save()?;
                 let moved = self.said(&format!("This machine runs the TorqOS it was installed with: the update moves it to TorqOS's releases ({releases})."));
+                return Ok(format!("{moved}{shown}"));
+            }
+            _ if moving.is_some() => {
+                let (old, to) = moving.context("the releases' address")?;
+                let mut d = self.candidate_data()?;
+                d.source = Some(to.clone());
+                let shown = self.lock_source(&to, all)?;
+                self.put_data(d)?;
+                self.save()?;
+                let moved = self.said(&format!("TorqOS's releases have a new address: the update moves this machine's source from {old} to {to} (the same releases, signed by the same key)."));
                 return Ok(format!("{moved}{shown}"));
             }
             _ => step(self.machine, "Locking the newest software", || self.machine.update_lock(&base, all))?,
@@ -1485,8 +1654,10 @@ impl<'a> Session<'a> {
     /// it did not sign is refused, before anything is loaded. The version it holds is kept with the
     /// candidate, for `show | compare` and `commit` to show (audit A3).
     fn release_signed(&mut self, lock: &str) -> Result<String> {
-        let repo = crate::software::releases_repo(&self.machine.releases()?);
-        let Some(rev) = crate::software::release_commit(lock, &repo) else { return Ok(String::new()) };
+        let releases = self.machine.releases()?;
+        let Some(rev) = crate::software::release_commit(lock, &releases).map_err(|why| anyhow::anyhow!("refused: {why}"))? else { return Ok(String::new()) };
+        // At their address now, whichever name the lock has them by: the same repository.
+        let repo = releases.fetch_url();
         let signed = step(self.machine, "Checking the release's signature", || self.machine.check_release(&repo, &rev))?;
         let version = signed.version.filter(|v| crate::release::is_version(&v.number));
         let named = version.as_ref().map(|v| format!(" (TorqOS {})", shown_version(v))).unwrap_or_default();
@@ -1803,6 +1974,10 @@ impl<'a> Session<'a> {
             }
             // The rules between settings, as `commit` applies them.
             crate::whole::software_allowed(&a.data)?;
+            // An agent's account evaluates nothing (ADR-056): its check is the broker's, at its commit.
+            if crate::agent::is_agent(&self.me) {
+                return Ok(self.said("not checked here: TorqOS checks an agent's change when it is proposed (commit), and says what it found"));
+            }
             let (checked, reused) = self.checked(&base, &files, ssh_relevant)?;
             let warned = self.warned(&checked.result.warnings);
             let again = if reused { self.said("As the last `commit check` of these same changes found (not evaluated again):") } else { String::new() };
@@ -1859,6 +2034,35 @@ impl<'a> Session<'a> {
         let tier = self.tier_of(&changes);
         // A person approves at a terminal: a system change, and a change to someone else's folder.
         let others = self.others_folders(&changes);
+        // The agent proposes, and a person applies (ADR-040, ADR-041): its commit stops at the
+        // proposal — there is no one here to ask, and nothing it could approve. Nothing is evaluated
+        // here (ADR-056): the agent's account is refused at the Nix daemon, so the broker has the
+        // change checked itself, and its answer is what is said.
+        // By its name (`torq-agent-<someone>`), as convenience: the broker is the authority — it refuses an
+        // agent's apply whatever torqcli does here.
+        if crate::agent::is_agent(&self.me) {
+            if o.confirm.is_some() {
+                bail!("not proposed: the agent proposes, and a commit confirmed is a person's to make");
+            }
+            if at.is_some() {
+                bail!("not proposed: the agent proposes, and a commit at is a person's to approve");
+            }
+            let compare = a.compare(&self.whole())?;
+            let scratch = tempfile::tempdir()?;
+            let diff = candidate::unified_diff(scratch.path(), &changes)?;
+            let reason = crate::history::one_line(&o.comment.clone().unwrap_or_else(|| summary(&compare)), usize::MAX);
+            self.may_write()?;
+            let proposed = self.machine.propose(&diff, &base, &reason)?;
+            let kept = self.discard_committed();
+            let seq = proposed.seq;
+            let (warned, checked) = match &proposed.check {
+                Some(ProposalCheck::Valid(warnings)) => (self.warned(warnings), " TorqOS checked it first: the configuration is valid with it.".to_string()),
+                Some(ProposalCheck::NotChecked(why)) => (String::new(), format!(" It could not be checked first ({}): it may fail when applied.", crate::history::one_line(why, 200))),
+                None => (String::new(), String::new()),
+            };
+            let said = format!("proposed as #{seq}: a person applies it (request system apply {seq}).{checked}");
+            return Ok(warned + &self.said(&said) + &kept);
+        }
         let (checked, reused) = self.checked(&base, &files, ssh_relevant)?;
         let reused_note = if reused { self.said("The candidate is as `commit check` checked it: that check's result is used, not evaluated again.") } else { String::new() };
         let warned = reused_note + &self.warned(&checked.result.warnings);
@@ -1900,27 +2104,6 @@ impl<'a> Session<'a> {
             (_, false) => Some(format!("This changes the settings of: {}.", others.join(", "))),
             _ => None,
         };
-        // The agent proposes, and a person applies (ADR-040, ADR-041): its commit stops at the
-        // proposal — there is no one here to ask, and nothing it could approve.
-        if self.me == AGENT {
-            if o.confirm.is_some() {
-                bail!("not proposed: the agent proposes, and a commit confirmed is a person's to make");
-            }
-            if at.is_some() {
-                bail!("not proposed: the agent proposes, and a commit at is a person's to approve");
-            }
-            let scratch = tempfile::tempdir()?;
-            let diff = candidate::unified_diff(scratch.path(), &changes)?;
-            let reason = crate::history::one_line(&o.comment.clone().unwrap_or_else(|| summary(&compare)), usize::MAX);
-            self.may_write()?;
-            let (seq, applied) = self.machine.propose(&diff, &base, &reason)?;
-            let kept = self.discard_committed();
-            let said = match applied {
-                Some(change) => format!("proposed as #{seq} and applied as change #{change}, under the trust of the person whose folder it is (request system revert {change} undoes it)"),
-                None => format!("proposed as #{seq}: a person applies it (request system apply {seq})"),
-            };
-            return Ok(warned + &self.said(&said) + &kept);
-        }
         // Already approved (the install question): asked again only with what it did not show.
         let more = shown[compared..].to_string();
         let why = why.filter(|_| !asked || !more.trim().is_empty());
@@ -2157,7 +2340,7 @@ impl<'a> Session<'a> {
     /// `load set`: each line a `set` or `delete` command, from the top (what `| display set` writes).
     fn load_set(&mut self, text: &str) -> Result<String> {
         self.edit.clear();
-        let mut n = 0;
+        let (mut n, mut told) = (0, String::new());
         for (i, line) in text.lines().enumerate() {
             let w = words(line).with_context(|| format!("line {}", i + 1))?;
             match w.first().map(String::as_str) {
@@ -2166,11 +2349,15 @@ impl<'a> Session<'a> {
                 Some("set" | "delete") => {}
                 Some(_) => bail!("line {}: only `set` and `delete` lines load (`| display set` writes them)", i + 1),
             }
-            self.exec_words(&w).with_context(|| format!("line {}: {}", i + 1, crate::history::one_line(line, 80)))?;
+            let said = self.exec_words(&w).with_context(|| format!("line {}: {}", i + 1, crate::history::one_line(line, 80)))?;
+            // A line's warning is shown under its number: in a long file it would not say where it came from.
+            if !said.is_empty() {
+                told.push_str(&format!("line {}:\n{said}", i + 1));
+            }
             n += 1;
         }
         let d = self.candidate_data()?;
-        Ok(format!("{}{}", self.said(&format!("load complete ({n} line{})", if n == 1 { "" } else { "s" })), self.rules_note(&d)))
+        Ok(format!("{told}{}{}", self.said(&format!("load complete ({n} line{})", if n == 1 { "" } else { "s" })), self.rules_note(&d)))
     }
 
     /// `load override` (the file is the candidate) or `load merge` (the file's settings set onto it).
@@ -2759,6 +2946,8 @@ mod tests {
         secret_calls: RefCell<Vec<String>>,
         /// The person's known_hosts lines.
         known_hosts: Vec<String>,
+        /// What the broker's check of an agent's proposal found (None: it says nothing of one).
+        proposal_check: Option<ProposalCheck>,
     }
     impl Machine for Fake {
         /// One evaluation: the warnings a test gives, and SSH after the change — as the evaluator would:
@@ -2922,6 +3111,13 @@ mod tests {
             self.secret_calls.borrow_mut().push(format!("{} {name} {user:?} by {me}", act.verb()));
             Ok(format!("{} {name}\n", act.verb()))
         }
+        fn secret_approval(&self, a: &crate::secrets::Approval) -> Result<String> {
+            Ok(format!("asked the broker: {}\n", a.args(crate::secrets::Place::Terminal).join(" ")))
+        }
+        fn secret_approvals(&self, waiting: bool) -> Result<String> {
+            let clock = crate::history::Clock { now: 0, offset: 0 };
+            Ok(if waiting { crate::secrets::waiting_shown(&serde_json::json!({}), &clock) } else { crate::secrets::allowed_shown(&serde_json::json!({}), &clock) })
+        }
         fn secrets_kept(&self) -> Result<Vec<crate::secrets::Kept>> {
             Ok(self.kept.clone())
         }
@@ -2943,15 +3139,15 @@ mod tests {
         fn proposals(&self, _fit: Option<usize>) -> Result<String> {
             Ok("(no proposals)\n".into())
         }
-        fn trust(&self, minutes: Option<u32>) -> Result<String> {
-            Ok(format!("trust {minutes:?}\n"))
+        fn decline_proposal(&self, seq: u64, me: &str) -> Result<String> {
+            Ok(format!("declined proposal #{seq} for {me}\n"))
         }
         fn apply_proposal(&self, seq: u64, me: &str) -> Result<String> {
             Ok(format!("applied proposal #{seq} for {me}\n"))
         }
-        fn propose(&self, diff: &str, base: &str, reason: &str) -> Result<(u64, Option<u64>)> {
+        fn propose(&self, diff: &str, base: &str, reason: &str) -> Result<Proposed> {
             self.commits.borrow_mut().push((diff.into(), base.into(), "proposed".into(), reason.into(), None));
-            Ok((41, None))
+            Ok(Proposed { seq: 41, check: self.proposal_check.clone() })
         }
         fn revert(&self, seq: u64, me: &str) -> Result<String> {
             Ok(format!("reverted {seq} for {me}\n"))
@@ -2971,18 +3167,24 @@ mod tests {
         fn update_lock(&self, base: &str, all: bool) -> Result<String> {
             self.meanwhile();
             self.bases.borrow_mut().push(base.into());
-            Ok(self.newest(all))
+            Ok(self.newest(all, RELEASES_REPO))
         }
         fn lock_with(&self, base: &str, flake_nix: &str, all: bool) -> Result<String> {
             self.bases.borrow_mut().push(base.into());
             self.flakes.borrow_mut().push(flake_nix.into());
-            Ok(self.newest(all))
+            // The releases as a tarball (`github:`), as Nix would lock that source.
+            if flake_nix.contains("github:netstacks/torqos-releases") {
+                return Ok(r#"{"nodes":{"root":{"inputs":{"torq":"torq"}},"torq":{"locked":{"type":"github","owner":"netstacks","repo":"torqos-releases","rev":"0123456789abcdef0123456789abcdef01234567","narHash":"r"}}},"version":7}"#.into());
+            }
+            // A release locked at the address the flake names (now, or an earlier one).
+            Ok(self.newest(all, if flake_nix.contains("netstacks/torqos-releases") { FORMER_REPO } else { RELEASES_REPO }))
         }
-        fn releases(&self) -> Result<String> {
-            Ok(RELEASES.into())
+        fn releases(&self) -> Result<torq_wire::releases::Releases> {
+            Ok(torq_wire::releases::Releases { url: RELEASES.into(), former: vec![FORMER_REPO.into()] })
         }
         fn check_release(&self, repo: &str, rev: &str) -> Result<crate::release::Signed> {
-            assert_eq!(repo, "https://github.com/netstacks/torqos-releases", "the machine's releases");
+            // Always at their address now, whichever name the lock has them by.
+            assert_eq!(repo, RELEASES_REPO, "the machine's releases");
             self.release_checks.borrow_mut().push(rev.into());
             match &self.release {
                 Some((r, true)) if r == rev => Ok(crate::release::Signed { said: "Good \"git\" signature for torqos-release".into(), version: self.release_version.clone().map(|number| crate::release::Version { number, exact: !self.release_inexact }) }),
@@ -3001,10 +3203,10 @@ mod tests {
                 None => {}
             }
         }
-        /// What locking finds newest: the release, if a test gives one.
-        fn newest(&self, all: bool) -> String {
+        /// What locking finds newest: the release (at the releases' address `at`), if a test gives one.
+        fn newest(&self, all: bool, at: &str) -> String {
             match &self.release {
-                Some((rev, _)) => format!(r#"{{"nodes":{{"root":{{"inputs":{{"torq":"torq"}}}},"torq":{{"locked":{{"type":"git","url":"https://github.com/netstacks/torqos-releases","rev":"{rev}","lastModified":{},"narHash":"r"}}}}}},"version":7}}"#, self.release_date.unwrap_or(NEWER)),
+                Some((rev, _)) => format!(r#"{{"nodes":{{"root":{{"inputs":{{"torq":"torq"}}}},"torq":{{"locked":{{"type":"git","url":"{at}","rev":"{rev}","lastModified":{},"narHash":"r"}}}}}},"version":7}}"#, self.release_date.unwrap_or(NEWER)),
                 None => lock(if all { NEWER_ALL } else { NEWER }),
             }
         }
@@ -3282,6 +3484,26 @@ mod tests {
         assert!(words(r#"set "open"#).is_err());
     }
 
+    /// A `[` only opens a list in a `set` or `delete` line: elsewhere it is text, and a pipe after it is
+    /// still a pipe (a word does not say whether it was quoted).
+    #[test]
+    fn a_bracket_outside_set_does_not_swallow_a_pipe() {
+        for line in [r#"help "[" | grep x"#, r#"commit comment "[" | no-more"#, "show | grep [ | wc"] {
+            let w = words(line).unwrap();
+            let bar = w.iter().position(|x| x == "|");
+            assert_eq!(pipe_at(&w), bar, "{line}");
+        }
+        let line = crate::grammar::read_line(Mode::Operational, &words(r#"help "[" | grep x"#).unwrap()).unwrap();
+        assert_eq!(line.filters.len(), 1);
+        // Completion after it offers the filters, as after any pipe.
+        assert!(!crate::grammar::pipe_next(Mode::Operational, &words(r#"help "[" |"#).unwrap()).is_empty());
+        // In a `set` (also from `top`) a list's bar is still a value, and a list holding "[" is one.
+        for line in [r#"set a [ "|" ]"#, r#"top set a [ "|" ]"#, r#"delete a [ "|" ]"#, r#"set a [ "[" "|" ]"#] {
+            let w = words(line).unwrap();
+            assert_eq!(pipe_at(&w), None, "{line}");
+        }
+    }
+
     #[test]
     fn a_quoted_bar_alone_is_never_a_pipe() {
         let e = format!("{:#}", words(r#"show "|" compare"#).unwrap_err());
@@ -3296,7 +3518,12 @@ mod tests {
     }
 
     /// The test machine's releases (as /etc/torq/releases.json says).
-    const RELEASES: &str = "git+https://github.com/netstacks/torqos-releases?ref=stable";
+    const RELEASES: &str = "git+https://github.com/torqosorg/torqos-releases?ref=stable";
+    /// The repository of the releases now, as git fetches it.
+    const RELEASES_REPO: &str = "https://github.com/torqosorg/torqos-releases";
+    /// Their earlier address (a machine installed from 0.3.2 or before names it).
+    const FORMER_REPO: &str = "https://github.com/netstacks/torqos-releases";
+    const FORMER: &str = "git+https://github.com/netstacks/torqos-releases?ref=stable";
     /// A `flake.lock` whose `torq` input was last changed at `t` (seconds).
     fn lock(t: u64) -> String {
         format!(r#"{{"nodes":{{"root":{{"inputs":{{"torq":"torq"}}}},"torq":{{"locked":{{"lastModified":{t},"narHash":"h{t}"}}}}}},"version":7}}"#)
@@ -3307,6 +3534,36 @@ mod tests {
     /// The test repo, then two commits of software: `OLD` (rollback 1), then `NOW` (rollback 0).
     const OLD: u64 = 1_790_000_000;
     const NOW: u64 = 1_793_000_000;
+    /// A grant of a secret's uses, its end and an answer go to the broker as they were typed, and it decides. Not
+    /// from here: a grant of another person's secret.
+    #[test]
+    fn a_grant_goes_to_the_broker_unless_it_is_someone_elses() {
+        let d = repo();
+        let m = Fake::default();
+        let mut s = session(d.path(), None, &m);
+        assert_eq!(s.exec("request system secret allow gh for 30 user dev").unwrap(), "asked the broker: secret-grant --name gh --user dev --minutes 30\n");
+        assert_eq!(s.exec("request system secret allow revoke gh").unwrap(), "asked the broker: secret-revoke --name gh\n");
+        assert_eq!(s.exec("request system secret allow revoke gh user dev").unwrap(), "asked the broker: secret-revoke --name gh --user dev\n");
+        let e = format!("{:#}", s.exec("request system secret allow revoke gh user sam").unwrap_err());
+        assert!(e.contains("theirs to end"), "{e}");
+        assert_eq!(s.exec("request system secret approve 3").unwrap(), "asked the broker: secret-approve 3 --where terminal\n");
+        assert_eq!(s.exec("request system secret deny 3").unwrap(), "asked the broker: secret-deny 3 --where terminal\n");
+        assert_eq!(s.exec("request system secret deny 3 session").unwrap(), "asked the broker: secret-deny 3 --where terminal --rest-of-session\n");
+        let e = format!("{:#}", s.exec("request system secret allow gh for 30 user sam").unwrap_err());
+        assert!(e.contains("theirs alone"), "{e}");
+        assert_eq!(s.exec("request system secret allow revoke all").unwrap(), "asked the broker: secret-revoke\n", "ending them all");
+        // No `user` is the system's secret: with none of that name and one of their own, the line they meant is said.
+        sh(d.path(), "mkdir -p users/dev && printf '{\"mine\":{\"kind\":\"token\"}}\\n' > users/dev/secrets.json && git add -A && git commit -q -m mine");
+        let e = format!("{:#}", s.exec("request system secret allow mine for 5").unwrap_err());
+        assert!(e.ends_with("you have one of your own by that name: request system secret allow mine for 5 user dev"), "{e}");
+        // Ending one is read the same way: no `user` is the system's, and theirs is said.
+        let e = format!("{:#}", s.exec("request system secret allow revoke mine").unwrap_err());
+        assert!(e.ends_with("you have one of your own by that name: request system secret allow revoke mine user dev"), "{e}");
+        assert_eq!(s.exec("request system secret allow other for 5").unwrap(), "asked the broker: secret-grant --name other --minutes 5\n", "a name of no one's goes to the broker, which says so");
+        assert_eq!(s.exec("show system secrets waiting").unwrap(), "(no use of a secret is waiting for you)\n");
+        assert_eq!(s.exec("show system secrets allowed").unwrap(), "(no agent is let use a secret without asking)\n");
+    }
+
     /// ADR-052: a person's own secret is theirs; its rules are commits of their own file, the system's of the
     /// system's; no one else's is set, read or changed from here, and an administrator may delete only its value.
     #[test]
@@ -3323,27 +3580,30 @@ mod tests {
         let out = s.exec("request system secret allow gh https api.github.com user dev").unwrap();
         assert_eq!(out, "Changed what dev's secret gh may be used for (change #42).\n");
         let (diff, _, tier, reason, _) = m.commits.borrow().last().unwrap().clone();
-        assert_eq!((tier.as_str(), reason.as_str()), ("user", "Secret gh: may be sent to api.github.com"));
+        assert_eq!((tier.as_str(), reason.as_str()), ("user", "Secret gh may be sent to api.github.com"));
         assert!(diff.contains("+++ b/users/dev/secrets.json") && diff.contains("\"api.github.com\""), "{diff}");
         // What a secret is for comes first; then who.
-        let e = format!("{:#}", s.exec("request system secret allow ci agent").unwrap_err());
+        let e = format!("{:#}", s.exec("request system secret allow ci agent dev").unwrap_err());
         assert!(e.contains("not used for anything yet"), "{e}");
         s.exec("request system secret allow ci https api.github.com").unwrap();
         let (diff, _, tier, _, _) = m.commits.borrow().last().unwrap().clone();
         assert_eq!(tier, "system");
         assert!(diff.contains("+++ b/secrets/system.json"), "{diff}");
+        // A system secret names whose agent may use it, by its account (ADR-052, amended 2026-11-12; what it writes:
+        // secrets::tests::a_grant_to_an_agent_says_whose).
+        assert!(s.exec("request system secret allow ci agent").is_err(), "whose agent");
         // Deleting: its value, and for someone else's, only that.
         assert_eq!(s.exec("request system secret delete x user sam").unwrap(), "delete x\n");
         assert!(s.exec("request system secret delete none").is_err(), "nothing to delete");
         assert_eq!(*m.secret_calls.borrow(), ["set gh Some(\"dev\") by dev", "show gh Some(\"dev\") by dev", "delete x Some(\"sam\") by dev"]);
         let shown = s.exec("show system secrets").unwrap();
-        assert_eq!(shown, "dev's secrets:\n  gh                   has a value; used for nothing\nsam's secrets:\n  x                    has a value; used for nothing\n");
+        assert_eq!(shown, "dev's secrets:\n  gh                   value: set; uses: none\nsam's secrets:\n  x                    value: set; uses: none\n");
     }
 
     #[test]
     fn the_secrets_rules_shown_as_the_repository_has_them() {
         let d = repo();
-        sh(d.path(), "mkdir -p secrets users/dev && printf '%s' '{\"ci\":{\"kind\":\"token\",\"https\":{\"hosts\":[\"api.github.com\"]},\"actors\":[\"torq-agent\"]}}' > secrets/system.json \
+        sh(d.path(), "mkdir -p secrets users/dev && printf '%s' '{\"ci\":{\"kind\":\"token\",\"https\":{\"hosts\":[\"api.github.com\"]},\"actors\":[\"torq-agent-dev\"]}}' > secrets/system.json \
             && printf '%s' '{\"deploy\":{\"kind\":\"ssh-key\",\"ssh\":{\"hosts\":[\"github.com\"],\"known\":[\"github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"]},\"approve\":\"never\"}}' > users/dev/secrets.json && git add -A && git commit -qm rules");
         let gitlab = "gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf".to_string();
         let m = Fake { kept: vec![(None, "ci".into())], known_hosts: vec![gitlab.clone()], ..Default::default() };
@@ -3351,8 +3611,25 @@ mod tests {
         let shown = s.exec("show system secrets").unwrap();
         assert_eq!(
             shown,
-            "The system's secrets:\n  ci                   token, has a value; https to api.github.com; the agent too, approved first-use\n                       use: http://127.0.0.1:7800/system/ci/api.github.com/\ndev's secrets:\n  deploy               SSH key, no value yet; ssh to github.com; not the agent\n"
+            "The system's secrets:\n  ci                   token, value: set; HTTPS: api.github.com; torq-agent-dev: yes, ask each use\n                       use: http://127.0.0.1:7800/system/ci/api.github.com/\ndev's secrets:\n  deploy               SSH key, value: none; SSH: github.com; agent: no\n"
         );
+        // The same reading, each secret apart (TorqOS Settings' rows): whose, its value or none, its rule.
+        use torq_wire::secrets::{Approve, Kind};
+        let listed: Vec<crate::secrets::Listed> = crate::secrets::listed(&s.repo, &m.kept).unwrap().into_iter().map(Result::unwrap).collect();
+        let row = |l: &crate::secrets::Listed| (l.owner.clone(), l.name.clone(), l.has_value, l.rule.as_ref().map(|r| (r.kind, r.approve)), l.said());
+        assert_eq!(
+            listed.iter().map(row).collect::<Vec<_>>(),
+            [
+                (None, "ci".to_string(), true, Some((Kind::Token, Approve::EachUse)), "token, value: set; HTTPS: api.github.com; torq-agent-dev: yes, ask each use".to_string()),
+                (Some("dev".to_string()), "deploy".to_string(), false, Some((Kind::SshKey, Approve::EachUse)), "SSH key, value: none; SSH: github.com; agent: no".to_string()),
+            ]
+        );
+        // A rules file that cannot be read is said where its secrets would come; a value of its owner's is still listed.
+        sh(d.path(), "printf '%s' '{\"gh\":{\"kind\":\"token\"},\"gh\":{\"kind\":\"token\"}}' > users/dev/secrets.json && git add -A && git commit -qm twice");
+        let broken = crate::secrets::listed(&s.repo, &[(Some("dev".into()), "gh".into())]).unwrap();
+        assert!(matches!(&broken[1], Err(why) if why.starts_with("users/dev/secrets.json: ")), "{broken:?}");
+        assert_eq!(broken[2], Ok(crate::secrets::Listed { owner: Some("dev".into()), name: "gh".into(), has_value: true, rule: None }));
+        sh(d.path(), "git reset -q --hard HEAD~1");
         // A change starts from what is there; an SSH host comes with its key, as the person knows it.
         s.exec("request system secret allow deploy ssh gitlab.com user dev").unwrap();
         let (diff, ..) = m.commits.borrow().last().unwrap().clone();
@@ -3397,6 +3674,25 @@ mod tests {
         // `all`: every input.
         let out = s.exec("run request system update all").unwrap();
         assert!(out.contains(&format!("+   torq {};", crate::pkg::ymd(NEWER_ALL))) && out.ends_with("Loaded into the candidate: `commit` (in configuration mode) installs it.\n"), "{out}");
+    }
+
+    /// KNOWN-GAPS 6zzf: `show version` names the running TorqOS's number, an image's before any update, and the
+    /// lock's dates beside it; without a number (no os-release version), the dates alone.
+    #[test]
+    fn show_version_names_the_running_number() {
+        let d = repo_with_software();
+        let now = crate::pkg::ymd(NOW);
+        let m = Fake { running: Some("0.4.0-rc1".into()), ..Default::default() };
+        let out = session(d.path(), None, &m).exec("show version").unwrap();
+        assert!(out.lines().next().unwrap().ends_with(&format!("0.4.0-rc1 (torq {now})")), "{out}");
+        let m = Fake::default();
+        let out = session(d.path(), None, &m).exec("show version").unwrap();
+        assert!(out.lines().next().unwrap().ends_with(&format!("  torq {now}")), "{out}");
+        // A lock that names no inputs: said once, in one pair of brackets.
+        let d = repo();
+        let m = Fake { running: Some("0.4.0".into()), ..Default::default() };
+        let out = session(d.path(), None, &m).exec("show version").unwrap();
+        assert!(out.lines().next().unwrap().ends_with("  0.4.0 (its flake.lock names no inputs)"), "{out}");
     }
 
     /// Audit A3: the software is shown as versions — the running one, and the release's, read from the
@@ -3528,6 +3824,46 @@ mod tests {
         let mut s = session(d.path(), None, &m);
         assert!(format!("{:#}", s.exec("request system update").unwrap_err()).contains("not signed by the TorqOS release key"));
         s.exec("configure").unwrap();
+        assert_eq!(s.exec("show | compare").unwrap(), "No changes: the candidate is the configuration in effect.\n");
+        // At the releases' earlier address (a machine installed from 0.3.2): the update moves the source to their
+        // address now, in the candidate, said and shown; the release checked the same, at their address now.
+        let d = machine(FORMER);
+        let m = Fake { answer: true, release: Some((rev.into(), true)), ..Default::default() };
+        let mut s = session(d.path(), None, &m);
+        let out = s.exec("request system update").unwrap();
+        assert!(out.starts_with(&format!("TorqOS's releases have a new address: the update moves this machine's source from {FORMER} to {releases} (the same releases, signed by the same key).\n")), "{out}");
+        assert!(out.contains("TorqOS release 0123456789ab: signed by the TorqOS release key.\n"), "{out}");
+        assert_eq!(*m.release_checks.borrow(), [rev]);
+        assert!(m.flakes.borrow()[0].contains(&format!("torq.url = \"{releases}\";")), "locked at the address now");
+        s.exec("configure").unwrap();
+        let compare = s.exec("show | compare").unwrap();
+        assert!(compare.starts_with(&format!("[edit system software torq]\n-   source {FORMER};\n+   source {releases};\n")), "{compare}");
+        assert_eq!(s.exec("commit").unwrap(), "commit complete (change #42)\n");
+        // Not signed: refused at the earlier address too, nothing loaded.
+        let d = machine(FORMER);
+        let m = Fake { answer: true, release: Some((rev.into(), false)), ..Default::default() };
+        let mut s = session(d.path(), None, &m);
+        assert!(format!("{:#}", s.exec("request system update").unwrap_err()).contains("not signed by the TorqOS release key"));
+        s.exec("configure").unwrap();
+        assert_eq!(s.exec("show | compare").unwrap(), "No changes: the candidate is the configuration in effect.\n");
+        // Set by hand to the earlier address: still the releases, so still checked (and refused unsigned).
+        let d = machine(releases);
+        for (signed, ok) in [(true, true), (false, false)] {
+            let m = Fake { answer: true, release: Some((rev.into(), signed)), ..Default::default() };
+            let mut s = session(d.path(), None, &m);
+            s.exec("configure").unwrap();
+            let r = s.exec(&format!("set system software torq source \"{FORMER}\""));
+            assert_eq!(r.is_ok(), ok, "{r:?}");
+            assert_eq!(*m.release_checks.borrow(), [rev], "checked at the earlier address too");
+        }
+        // The releases as a tarball (`github:`, at the earlier address here): refused, not checked, nothing loaded.
+        let d = machine(releases);
+        let m = Fake { answer: true, release: Some((rev.into(), true)), ..Default::default() };
+        let mut s = session(d.path(), None, &m);
+        s.exec("configure").unwrap();
+        let e = format!("{:#}", s.exec("set system software torq source github:netstacks/torqos-releases").unwrap_err());
+        assert!(e.contains("refused: the releases are taken as git"), "{e}");
+        assert!(m.release_checks.borrow().is_empty(), "never taken as checked");
         assert_eq!(s.exec("show | compare").unwrap(), "No changes: the candidate is the configuration in effect.\n");
         // Any other source: no releases, nothing to check.
         let d = machine("github:netstacks/torqos");
@@ -3890,6 +4226,57 @@ mod tests {
         }
     }
 
+    /// A list value that is exactly `|` comes back from `| display set` (KNOWN-GAPS 6q): written inside
+    /// brackets, it is a value, not a pipe, and a pipe outside brackets is still a pipe.
+    #[test]
+    fn a_bar_as_a_lists_value_comes_back_from_display_set() {
+        let (d, m) = (repo(), Fake::default());
+        let mut s = session(d.path(), None, &m);
+        run(&mut s, &["configure", r#"set services httpd virtualHosts example.com serverAliases [ "|" a ]"#]);
+        let shown = s.exec("show | display set").unwrap();
+        assert!(shown.contains(r#"serverAliases [ "|" ]"#), "{shown}");
+        let (d2, m2) = (repo(), Fake::default());
+        let mut again = session(d2.path(), None, &m2);
+        again.exec("configure").unwrap();
+        for line in shown.lines() {
+            again.exec(line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
+        }
+        assert_eq!(again.exec("show").unwrap(), s.exec("show").unwrap());
+        // `delete` names it the same way, and the pipe after a command is still a pipe.
+        again.exec(r#"delete services httpd virtualHosts example.com serverAliases [ "|" ]"#).unwrap();
+        assert!(!again.exec("show").unwrap().contains('|'));
+        assert!(again.exec("show | wc -l").is_ok());
+        // Unquoted inside a list it is not guessed at; the line is refused.
+        assert!(words("set a [ b | c ]").is_err());
+        assert_eq!(words(r#"show | grep "[" | wc"#).unwrap(), ["show", "|", "grep", "[", "|", "wc"]);
+    }
+
+    /// A single value that is exactly `|` comes back from `| display set` too (KNOWN-GAPS 6q): written
+    /// `[ "|" ]`, it is the value; after any other value a pipe is still a pipe.
+    #[test]
+    fn a_bar_as_a_single_value_comes_back_from_display_set() {
+        let (d, m) = (repo(), Fake::default());
+        let mut s = session(d.path(), None, &m);
+        run(&mut s, &["configure", r#"set fileSystems /data fsType [ "|" ]"#]);
+        let shown = s.exec("show | display set").unwrap();
+        assert!(shown.contains(r#"fsType [ "|" ]"#), "{shown}");
+        let (d2, m2) = (repo(), Fake::default());
+        let mut again = session(d2.path(), None, &m2);
+        again.exec("configure").unwrap();
+        for line in shown.lines() {
+            again.exec(line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
+        }
+        assert_eq!(again.exec("show | display set").unwrap(), shown);
+        // Another value is written plain, and a pipe after it is a pipe.
+        run(&mut again, &["set fileSystems /data fsType ext4"]);
+        let plain = again.exec("show | display set").unwrap();
+        assert!(plain.contains("fsType ext4") && !plain.contains('['), "{plain}");
+        assert!(again.exec("show | display set | wc -l").is_ok());
+        // Bare, a bar is not a value.
+        assert!(words("set fileSystems /data fsType |").is_ok());
+        assert!(s.exec("set fileSystems /data fsType |").is_err());
+    }
+
     /// A NixOS setting commits as its nixos/ file, system tier, asked; a person's own packages,
     /// by their NixOS path, stay user tier.
     #[test]
@@ -4068,6 +4455,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A delete that renumbers a list's entries says which number each one has now (KNOWN-GAPS 6w):
+    /// the entry itself or its last setting; the last entry, or a setting an entry outlives, moves none.
+    #[test]
+    fn a_delete_says_what_it_renumbered() {
+        let (d, m) = (repo(), Fake::default());
+        let mut s = session(d.path(), None, &m);
+        let at = "networking interfaces eth0 ipv4 addresses";
+        run(&mut s, &["configure"]);
+        for i in 1..=4 {
+            run(&mut s, &[&format!("set {at} {i} address 10.0.0.{i}"), &format!("set {at} {i} prefixLength 24")]);
+        }
+        assert_eq!(run(&mut s, &[&format!("delete {at} 4")]), "", "the last one: none after it");
+        assert_eq!(run(&mut s, &[&format!("delete {at} 1 prefixLength")]), "", "the entry is still there");
+        assert_eq!(run(&mut s, &["delete netw interf eth0 ipv4 addresses 1"]), format!("! {at}: entries 2 to 3 are now 1 to 2\n"));
+        assert_eq!(run(&mut s, &[&format!("delete {at} 1 prefixLength"), &format!("delete {at} 1 address")]), format!("! {at}: entry 2 is now 1\n"), "its last setting takes the entry");
+        assert_eq!(run(&mut s, &[&format!("delete {at} 1")]), "");
     }
 
     /// A change to how the machine starts is said so before anyone approves it; others are not.
@@ -4266,9 +4671,9 @@ mod tests {
         s.exec("configure").unwrap();
         // A rule between settings: said at once, refused at `commit` — never by the order of lines.
         let out = s.exec("set system software torq source path:/home/dev/torq").unwrap();
-        assert!(out.contains("! TorqOS from a folder (path:)") && out.contains("torq dev enable true") && out.contains("`commit` refuses until then"), "{out}");
-        assert!(s.exec("commit").unwrap_err().to_string().contains("torq dev enable true"));
-        assert!(s.exec("commit check").unwrap_err().to_string().contains("torq dev enable true"), "a check applies the same rules");
+        assert!(out.contains("! TorqOS from a folder (path:)") && out.contains("the setting `torq dev enable`") && out.contains("`commit` refuses until then"), "{out}");
+        assert!(s.exec("commit").unwrap_err().to_string().contains("the setting `torq dev enable`"));
+        assert!(s.exec("commit check").unwrap_err().to_string().contains("the setting `torq dev enable`"), "a check applies the same rules");
         assert!(m.commits.borrow().is_empty());
         // Nothing to load is never a configuration: an empty file or paste loads nothing.
         let empty = d.path().join("empty.conf");
@@ -4278,7 +4683,7 @@ mod tests {
         // In dev mode it may; turning dev mode off with the folder still the source does not commit.
         run(&mut s, &["rollback 0", "set torq dev enable true", "set system software torq source path:/home/dev/torq", "set torq dev enable false"]);
         let e = s.exec("commit").unwrap_err().to_string();
-        assert!(e.contains("torq dev enable true"), "{e}");
+        assert!(e.contains("the setting `torq dev enable`"), "{e}");
         assert!(m.commits.borrow().is_empty());
         // A saved configuration holds `system software …` before `torq dev …` (sorted): it loads back
         // whole, its lines in any order — the rule is checked on the result, not line by line.
@@ -4406,6 +4811,42 @@ mod tests {
         assert!(raw.contains("+++ b/flake.lock\n") && raw.contains("+{\"nodes\":{}}") && raw.contains("+++ b/flake.nix\n"), "{raw}");
         assert!(!raw.contains("host.json"), "only what changed: {raw}");
         assert_eq!(s.exec("show system rollback 0 compare 1").unwrap(), "No differences: configurations 0 and 1 have the same settings.\n", "the tree did not change");
+    }
+
+    #[test]
+    fn set_says_which_default_it_replaces() {
+        let (d, m) = (repo(), Fake::default());
+        let mut s = session(d.path(), None, &m);
+        s.exec("configure").unwrap();
+        let first = s.exec("set services openssh ports 2222").unwrap();
+        assert!(first.contains("services openssh ports replaces NixOS's default [ 22 ]"), "{first}");
+        // Once set, it replaces nothing: a second value is not a replacement.
+        assert!(!s.exec("set services openssh ports 2200").unwrap().contains("default"));
+        assert!(s.exec("set services openssh enable true").unwrap().contains("services openssh enable replaces NixOS's default false"));
+        // No known default (nullOr: null), an empty one, and a bad value (refused) say nothing.
+        assert!(!s.exec("set time timeZone Europe/Berlin").unwrap().contains("default"));
+        assert!(!s.exec("set services httpd extraConfig x").unwrap().contains("default"), "an empty default is not worth a line");
+        assert!(s.exec("set services openssh enable maybe").is_err());
+    }
+
+    #[test]
+    fn display_defaults_lists_what_nothing_sets() {
+        let (d, m) = (repo(), Fake::default());
+        let mut s = session(d.path(), None, &m);
+        s.exec("configure").unwrap();
+        let out = s.exec("show services openssh | display defaults").unwrap();
+        assert!(out.contains("services openssh enable: false\n") && out.contains("services openssh ports: [ 22 ]\n"), "{out}");
+        assert!(out.contains("services openssh settings LogLevel: INFO\n"), "{out}");
+        assert!(!out.contains("httpd"), "only what is shown: {out}");
+        s.exec("set services openssh ports 2222").unwrap();
+        let out = s.exec("show services openssh | disp def").unwrap();
+        assert!(out.contains("services openssh ports: [ 22 ] (set)\n") && out.contains("enable: false\n"), "abbreviated, and the set one marked: {out}");
+        // A whole configuration is too many; a place with no default says so.
+        assert!(format!("{:#}", s.exec("show | display defaults").unwrap_err()).contains("needs a place"));
+        assert!(s.exec("show torq dev | display defaults").unwrap().contains("torq dev enable: false"));
+        // The operational show takes it too.
+        s.exec("exit").unwrap();
+        assert!(s.exec("show configuration services openssh | display defaults").unwrap().contains("services openssh ports: [ 22 ]"));
     }
 
     #[test]
@@ -4615,13 +5056,37 @@ mod tests {
     #[test]
     fn the_agents_commit_proposes_and_stops() {
         let (d, m) = (repo(), Fake { answer: false, ..Fake::default() });
-        let mut s = Session::new(Schema::parse(include_str!("schema-fixture.json")).unwrap(), nixos_tree(), Repo::new(d.path()), None, &m, AGENT);
+        let mut s = Session::new(Schema::parse(include_str!("schema-fixture.json")).unwrap(), nixos_tree(), Repo::new(d.path()), None, &m, "torq-agent-dev");
         let out = run(&mut s, &["configure", "set system time-zone UTC", "commit"]);
         assert!(out.contains("proposed as #41: a person applies it (request system apply 41)"), "{out}");
         assert!(!out.contains("Commit?") && !out.contains("commit complete"), "{out}");
         assert_eq!(m.commits.borrow().len(), 1);
         assert_eq!(m.commits.borrow()[0].2, "proposed", "proposed, not committed");
-        let mut s = Session::new(Schema::parse(include_str!("schema-fixture.json")).unwrap(), nixos_tree(), Repo::new(d.path()), None, &m, AGENT);
+        // Nothing is evaluated as the agent (ADR-056: its account is refused at the Nix daemon): not the
+        // change, not SSH before it. The broker checks it, and its answer is what is said.
+        assert!(m.checks.borrow().is_empty() && *m.ssh_calls.borrow() == 0, "the agent's commit evaluated something");
+        let agent = |m: &Fake, lines: &[&str]| {
+            let mut s = Session::new(Schema::parse(include_str!("schema-fixture.json")).unwrap(), nixos_tree(), Repo::new(d.path()), None, m, "torq-agent-dev");
+            run(&mut s, lines)
+        };
+        // An evaluation that would fail is never reached, whatever the change touches (SSH too).
+        let m = Fake { broken: Some("cannot open connection to remote store 'daemon'".into()), proposal_check: Some(ProposalCheck::Valid(vec!["the option x is deprecated".into()])), ..Fake::default() };
+        let out = agent(&m, &["configure", "set services openssh enable true", "commit"]);
+        assert!(out.contains("proposed as #41: a person applies it (request system apply 41). TorqOS checked it first: the configuration is valid with it."), "{out}");
+        assert!(out.contains("warning: the option x is deprecated") && !out.contains("daemon"), "{out}");
+        assert!(m.checks.borrow().is_empty() && *m.ssh_calls.borrow() == 0 && m.asked.borrow().is_empty());
+        let out = agent(&m, &["configure", "set system time-zone UTC", "commit check"]);
+        assert!(out.contains("TorqOS checks an agent's change when it is proposed") && !out.contains("configuration check succeeds"), "{out}");
+        assert!(m.checks.borrow().is_empty(), "the agent's commit check evaluated something");
+        // The package search asks the Nix daemon too: said in plain words, not tried.
+        let mut s = Session::new(Schema::parse(include_str!("schema-fixture.json")).unwrap(), nixos_tree(), Repo::new(d.path()), None, &m, "torq-agent-dev");
+        let out = s.exec("show packages top").unwrap();
+        assert!(out.starts_with("By name only (an agent's account cannot search the descriptions):\n") && out.contains("  btop\n") && out.contains("  htop\n"), "{out}");
+        assert!(s.exec("show packages nosuchthing").unwrap().starts_with("No package of this machine has nosuchthing in its name."));
+        let m = Fake { proposal_check: Some(ProposalCheck::NotChecked("the check did not finish in time".into())), ..Fake::default() };
+        let out = agent(&m, &["configure", "set system time-zone UTC", "commit"]);
+        assert!(out.contains("proposed as #41: a person applies it (request system apply 41). It could not be checked first (the check did not finish in time): it may fail when applied."), "{out}");
+        let mut s = Session::new(Schema::parse(include_str!("schema-fixture.json")).unwrap(), nixos_tree(), Repo::new(d.path()), None, &m, "torq-agent-dev");
         run(&mut s, &["configure", "set system time-zone UTC"]);
         let e = format!("{:#}", s.exec("commit confirmed 5").unwrap_err());
         assert!(e.contains("a commit confirmed is a person's"), "{e}");
@@ -4731,7 +5196,7 @@ mod tests {
         let e = format!("{:#}", run_err(&mut s, &["configure"], "commit at 10:00"));
         assert!(e.contains("changes nothing"), "{e}");
         // The agent proposes; a time is a person's to approve.
-        let mut s = Session::new(Schema::parse(include_str!("schema-fixture.json")).unwrap(), nixos_tree(), Repo::new(d.path()), None, &m, AGENT);
+        let mut s = Session::new(Schema::parse(include_str!("schema-fixture.json")).unwrap(), nixos_tree(), Repo::new(d.path()), None, &m, "torq-agent-dev");
         let e = format!("{:#}", run_err(&mut s, &["configure", "set system time-zone UTC"], "commit at 10:00"));
         assert!(e.contains("a commit at is a person's"), "{e}");
         assert!(m.at_commits.borrow().is_empty() && m.commits.borrow().is_empty());
@@ -4969,6 +5434,23 @@ mod tests {
         let mut s = session(d.path(), None, &yes);
         run(&mut s, &["configure", "set virtualisation docker enable true", "set system time-zone UTC", "delete"]);
         assert_eq!(s.exec("show").unwrap(), "", "nothing left");
+    }
+
+    /// `load set` shows what its lines print (a warning, what a delete renumbered), each under its
+    /// line's number in the file, before "load complete".
+    #[test]
+    fn load_set_shows_what_its_lines_say() {
+        let (d, m) = (repo(), Fake::default());
+        let mut s = session(d.path(), None, &m);
+        let at = "networking interfaces eth0 ipv4 addresses";
+        let lines = d.path().join("l.set");
+        std::fs::write(&lines, format!("set {at} 1 address 10.0.0.1\nset {at} 2 address 10.0.0.2\n\n# a note\ndelete {at} 1\ndelete time timeZone\n")).unwrap();
+        let out = run(&mut s, &["configure", &format!("load set {}", lines.display())]);
+        assert_eq!(
+            out.lines().skip_while(|l| !l.starts_with("line ")).collect::<Vec<_>>(),
+            ["line 5:", &format!("! {at}: entry 2 is now 1"), "line 6:", "! nothing deleted: time timeZone is not set", "load complete (4 lines)"],
+            "{out}"
+        );
     }
 
     /// `load … terminal`: what is pasted, up to Ctrl-D — brace format for override and merge, `set`
@@ -5314,5 +5796,19 @@ mod tests {
         let out = s.exec("request system update").unwrap();
         assert!(out.starts_with("This machine runs the TorqOS it was installed with") && !out.contains("other changes"), "{out}");
         assert!(m.asked.borrow().is_empty() && m.commits.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod answers {
+    use super::Answer;
+
+    #[test]
+    fn a_deletion_stops_at_a_persons_no_and_not_for_a_script() {
+        assert_eq!(Answer::No.unless_no("deleted").as_deref(), Some("Not deleted.\n"));
+        assert_eq!(Answer::Yes.unless_no("deleted"), None);
+        assert_eq!(Answer::NobodyToAsk.unless_no("deleted"), None);
+        // A change to the system is another matter: no one to ask is a refusal.
+        assert!(Answer::NobodyToAsk.go_on("committed").is_err());
     }
 }

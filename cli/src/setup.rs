@@ -110,6 +110,33 @@ pub fn hardware_file(image: &Path, detected: &Path) -> PathBuf {
     if detected.is_file() { detected.to_path_buf() } else { image.join("hardware-configuration.nix") }
 }
 
+/// The drivers from outside the kernel a hardware file names (`boot.extraModulePackages`, one line as
+/// nixos-generate-config writes it), if any: what the installer carries for the first build has none
+/// of them (ADR-048 5, KNOWN-GAPS 6zu).
+fn own_drivers(hardware: &str) -> Option<String> {
+    let named = hardware.lines().find_map(|l| l.trim().strip_prefix("boot.extraModulePackages = [")?.strip_suffix("];"))?.trim();
+    (!named.is_empty()).then(|| named.to_string())
+}
+
+/// What to say before a build when the hardware file among `files` names a driver from outside the
+/// kernel (`own_drivers`). Broadcom's `broadcom_sta` is unfree, which TorqOS refuses unless told
+/// otherwise (modules/unfree.nix): no network helps it, so that case does not say one would.
+fn driver_notice(files: &[(String, Vec<u8>)]) -> Option<String> {
+    let (_, hardware) = files.iter().find(|(rel, _)| rel == "hardware-configuration.nix")?;
+    let drivers = own_drivers(&String::from_utf8_lossy(hardware))?;
+    Some(if drivers.contains("broadcom_sta") {
+        format!("This machine's hardware needs Broadcom's Wi-Fi driver ({drivers}). It is not free software, and TorqOS allows none unless told to: the first build will fail, with a network or without one. A different network adapter (a USB one, say) avoids it.")
+    } else {
+        format!("This machine's hardware needs a driver that is not in the kernel ({drivers}). The installer does not carry it: the first build fetches it, and needs the network for that.")
+    })
+}
+
+/// What setup and adopt print before the build for the files they wrote: the driver sentence
+/// (`driver_notice`) on a line of its own after a blank one, or nothing.
+fn notice_before_build(files: &[(String, Vec<u8>)]) -> String {
+    driver_notice(files).map(|n| format!("\n{n}\n")).unwrap_or_default()
+}
+
 /// The config repo's files for `a`: TorqOS's template (`template`: its templates/config) with the
 /// answers, the image's lock (`image`), this machine's hardware file (`hardware`: `hardware_file`),
 /// TorqOS from `source` (a store path), for
@@ -168,7 +195,7 @@ pub fn run() -> Result<()> {
     let repo = Path::new(REPO);
     // The network first (ADR-048, amended): what follows offers what needs it only when it is there.
     println!("\n{}\n", welcome());
-    let online = crate::network::step(&welcome)?;
+    let mut online = crate::network::step(&welcome)?;
     let mut first = true;
     loop {
         // Anything a setup cut short left: gone, to start clean. That includes Nix's caches of the
@@ -177,9 +204,7 @@ pub fn run() -> Result<()> {
         // build would fail on them. Before change #1 nothing else on the image uses them.
         let _ = std::fs::remove_dir_all(repo);
         let _ = std::fs::remove_dir_all(BUILD_CACHE);
-        if !std::mem::take(&mut first) {
-            println!("\n{}\n", welcome());
-        }
+        online = offer_network(&mut first, online, || println!("\n{}\n", welcome()), || crate::network::step(&welcome))?;
         const HOW: &str = "How should this machine start?\n  1  as a new machine\n  2  from a repository: become the machine it holds";
         if online {
             println!("\n{HOW}");
@@ -236,6 +261,37 @@ pub fn run() -> Result<()> {
     }
 }
 
+/// Starting over after a build that failed: a machine that had no network is offered one again (`step`),
+/// since the build may have failed for want of it; one that had one is left as it is.
+fn network_again(online: bool, step: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    if online { Ok(true) } else { step() }
+}
+
+/// The network at the top of each pass of setup's loop: not on the first (`first`, which this
+/// clears: the network step has just run), and on every later one the welcome (`show`) and
+/// `network_again`.
+fn offer_network(first: &mut bool, online: bool, show: impl FnOnce(), step: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    if std::mem::take(first) {
+        return Ok(online);
+    }
+    show();
+    network_again(online, step)
+}
+
+/// What the summary says of development mode (`torq.dev.enable`, which makes sudo ask no password): that the
+/// tree's settings turn it on; and, when the configuration attaches Nix files, that those were not read for it.
+/// A Nix file is code: only evaluating it could say, so it is not guessed at.
+fn dev_notes(found: &serde_json::Value) -> Vec<&'static str> {
+    let mut notes = vec![];
+    if found["dev"].as_bool().unwrap_or(false) {
+        notes.push("It turns development mode on (the setting `torq dev enable`): sudo asks no password here either. For developing TorqOS only.");
+    }
+    if found["files"].as_array().is_some_and(|f| !f.is_empty()) {
+        notes.push("Its attached Nix files were not read for development mode: if one turns it on, this machine becomes a development machine.");
+    }
+    notes
+}
+
 /// What adopting a repository asked (ADR-036).
 struct Adopting {
     url: String,
@@ -278,7 +334,7 @@ fn adopt_questions() -> Result<Option<Adopting>> {
             Ok(v) => break v,
             Err(e) => {
                 println!("  {}", crate::history::clean(&format!("{e:#}")));
-                if line("Try again? (yes / no)", "yes")? != "yes" {
+                if !confirm("Try again? (yes / no)")? {
                     return Ok(None);
                 }
             }
@@ -316,7 +372,10 @@ fn adopt_questions() -> Result<Option<Adopting>> {
     match found["remote"].as_str() {
         Some(r) if r == url => {}
         Some(r) => println!("  ! It names another remote: {}", crate::history::one_line(r, 100)),
-        None => println!("  ! It names no remote: this machine will not push there until `torq remote url` is set."),
+        None => println!("  ! It names no remote: this machine will not push there until the setting `torq remote url` is set."),
+    }
+    for note in dev_notes(&found) {
+        println!("  ! {note}");
     }
     println!("  This machine's own hardware file and software take the place of the repository's.");
     let hash = loop {
@@ -331,7 +390,7 @@ fn adopt_questions() -> Result<Option<Adopting>> {
         }
         break hash(&p)?;
     };
-    if line("Become this machine? (yes / no)", "yes")? != "yes" {
+    if !confirm("Become this machine? (yes / no)")? {
         return Ok(None);
     }
     Ok(Some(Adopting { url, host, user, hash, head, tip }))
@@ -362,6 +421,8 @@ fn adopt(a: &Adopting) -> Result<()> {
     let _ = std::fs::remove_file(&file);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)?;
     writeln!(f, "{}", a.hash)?;
+    // The hardware file is this machine's own, so a driver it names is needed whatever the repository holds.
+    print!("{}", notice_before_build(&mine));
     println!();
     let ok = {
         let _p = crate::run::Progress::start("Building this machine's system and switching to it");
@@ -416,7 +477,7 @@ fn ask() -> Result<Answers> {
         Remote::Both => "SSH with your password or key",
     };
     println!("\n  machine {}, time zone {}, user {}, logging in: {how}", a.host, a.zone, a.user);
-    if line("Set up the machine with these? (yes / no)", "yes")? != "yes" {
+    if !confirm("Set up the machine with these? (yes / no)")? {
         return ask();
     }
     Ok(a)
@@ -447,6 +508,8 @@ fn apply(a: &Answers) -> Result<()> {
         std::fs::write(&p, bytes).with_context(|| format!("writing {}", p.display()))?;
     }
     register_carried(&Path::new("/").join(crate::install::REGISTRATION))?;
+    // Said before the build, which would otherwise fetch it, or fail offline, without a word (ADR-048 5).
+    print!("{}", notice_before_build(&files));
     // The broker as a service of its own, not a child of this console program: the switch starts the
     // console's login prompt, which takes the console from setup (and stops this unit) — the broker
     // finishes regardless, and records change #1.
@@ -545,6 +608,17 @@ pub(crate) fn until<T>(mut ask: impl FnMut() -> Result<String>, check: impl Fn(&
 /// One answer, `default` if none is typed.
 fn line(question: &str, default: &str) -> Result<String> {
     line_under(&welcome, question, default)
+}
+
+/// A yes or no answer, asked until it is one: "y" or "yes" is yes, "n" or "no" is no.
+fn confirm(question: &str) -> Result<bool> {
+    loop {
+        match line(question, "yes")?.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
+            _ => println!("  Please answer yes or no."),
+        }
+    }
 }
 
 /// One answer under `heading` (shown again if the console is taken over: `asked`), `default` if
@@ -697,6 +771,93 @@ mod tests {
         std::fs::remove_file(&detected).unwrap();
         std::fs::create_dir(&detected).unwrap();
         assert_eq!(hardware_file(image.path(), &detected), image.path().join("hardware-configuration.nix"), "only a file counts");
+    }
+
+    /// A hardware file that names a driver from outside the kernel is one the first build needs the
+    /// network for; one that names none, or has no such line (the image's), is not.
+    #[test]
+    fn drivers_the_installer_does_not_carry() {
+        let file = |named: &str| format!("{{ config, ... }}:\n{{\n  boot.kernelModules = [ \"kvm-intel\" \"wl\" ];\n  boot.extraModulePackages = [{named}];\n}}\n");
+        assert_eq!(own_drivers(&file(" config.boot.kernelPackages.broadcom_sta ")).as_deref(), Some("config.boot.kernelPackages.broadcom_sta"));
+        assert_eq!(own_drivers(&file(" ")), None);
+        assert_eq!(own_drivers("{ ... }: { }\n"), None);
+    }
+
+    /// What setup and adopt say before a build, from the hardware file among the files they write: a
+    /// driver the installer does not carry needs the network; Broadcom's unfree one fails with or without
+    /// one, and does not say a network would help. No driver, no hardware file: nothing said.
+    #[test]
+    fn the_driver_sentence() {
+        let hw = |named: &str| vec![("hardware-configuration.nix".to_string(), format!("{{ ... }}:\n{{\n  boot.extraModulePackages = [{named}];\n}}\n").into_bytes())];
+        let other = driver_notice(&hw(" config.boot.kernelPackages.v4l2loopback ")).unwrap();
+        assert!(other.contains("v4l2loopback") && other.contains("needs the network"), "{other}");
+        let broadcom = driver_notice(&hw(" config.boot.kernelPackages.broadcom_sta ")).unwrap();
+        assert!(broadcom.contains("broadcom_sta") && broadcom.contains("not free software") && broadcom.contains("with a network or without one"), "{broadcom}");
+        assert!(!broadcom.contains("needs the network"), "{broadcom}");
+        assert_eq!(driver_notice(&hw(" ")), None);
+        assert_eq!(driver_notice(&[("flake.nix".to_string(), b"boot.extraModulePackages = [ x ];".to_vec())]), None, "only the hardware file is read");
+    }
+
+    /// The summary of an adopted configuration on development mode: set in the tree, said; attached Nix files,
+    /// said to be unread; neither, nothing.
+    #[test]
+    fn development_mode_in_the_summary() {
+        use serde_json::json;
+        assert!(dev_notes(&json!({"dev": false, "files": []})).is_empty());
+        let tree = dev_notes(&json!({"dev": true, "files": []}));
+        assert_eq!(tree.len(), 1);
+        assert!(tree[0].contains("turns development mode on"));
+        let attached = dev_notes(&json!({"dev": false, "files": ["extra.nix"]}));
+        assert_eq!(attached.len(), 1);
+        assert!(attached[0].contains("not read for development mode"));
+        assert_eq!(dev_notes(&json!({"dev": true, "files": ["extra.nix"]})).len(), 2);
+    }
+
+    /// A setup started over offers the network again to a machine that had none, and leaves one that had.
+    #[test]
+    fn a_new_start_offers_wifi_again_only_when_offline() {
+        let mut asked = 0;
+        assert!(!network_again(false, || { asked += 1; Ok(false) }).unwrap());
+        assert!(network_again(false, || { asked += 1; Ok(true) }).unwrap(), "joined this time");
+        assert_eq!(asked, 2);
+        assert!(network_again(true, || panic!("already online")).unwrap());
+        assert!(network_again(false, || bail!("no console")).is_err());
+    }
+
+    /// The loop's own use of it: the first pass asks nothing (the step has just run) whatever the
+    /// state, every later pass shows the welcome, and offers the network only if there is none.
+    #[test]
+    fn the_loop_offers_wifi_from_its_second_pass() {
+        let (mut shown, mut asked) = (0, 0);
+        let mut first = true;
+        assert!(!offer_network(&mut first, false, || shown += 1, || { asked += 1; Ok(true) }).unwrap());
+        assert!(!first);
+        assert_eq!((shown, asked), (0, 0), "not on the first pass");
+        assert!(offer_network(&mut first, false, || shown += 1, || { asked += 1; Ok(true) }).unwrap(), "offline: offered, joined");
+        assert_eq!((shown, asked), (1, 1));
+        assert!(offer_network(&mut first, true, || shown += 1, || { asked += 1; Ok(false) }).unwrap(), "online: kept");
+        assert_eq!((shown, asked), (2, 1), "the welcome again, no question");
+    }
+
+    /// What adopt prints from the files it really writes (`files`, with a hardware file that names a
+    /// driver), and the same for setup's; none for a plain hardware file.
+    #[test]
+    fn adopt_prints_the_driver_sentence_from_its_files() {
+        let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/config");
+        if !template.join("flake.nix").exists() {
+            return;
+        }
+        let image = tempfile::tempdir().unwrap();
+        std::fs::write(image.path().join("flake.lock"), "{\"lock\":1}\n").unwrap();
+        let hw = image.path().join("hardware-configuration.nix");
+        let answers = Answers { host: "box".into(), zone: "UTC".into(), user: "alice".into(), hash: String::new(), remote: Remote::No, key: None };
+        let mine = |text: &str| {
+            std::fs::write(&hw, text).unwrap();
+            files(&answers, &template, image.path(), &hw, "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source", "x86_64-linux").unwrap()
+        };
+        assert_eq!(notice_before_build(&mine("{ ... }: { }\n")), "");
+        let said = notice_before_build(&mine("{ ... }:\n{\n  boot.extraModulePackages = [ config.boot.kernelPackages.broadcom_sta ];\n}\n"));
+        assert!(said.starts_with('\n') && said.ends_with(".\n") && said.contains("broadcom_sta") && said.contains("not free software"), "{said:?}");
     }
 }
 

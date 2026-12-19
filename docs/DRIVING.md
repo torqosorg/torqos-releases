@@ -6,14 +6,14 @@ to stop, and when to hand a session's work to a *different* session to check. Th
 
 Four rules that cover most of what goes wrong:
 
-1. **One session writes in a tree at a time.** Two sessions in `~/torq` overwrite each other.
-   A second piece of work gets its own worktree and branch (`git worktree add ~/torq-<name> -b
-   <name>`), as the other sessions' worktrees beside `~/torq` are.
+1. **One session writes in a tree at a time.** Two sessions in `~/torqos` overwrite each other.
+   A second piece of work gets its own worktree and branch (`git worktree add ~/torqos-<name> -b
+   <name>`), as the other sessions' worktrees beside `~/torqos` are.
 2. **The session that built it never judges it.** A builder will tell you it works. A fresh
    session, given only the diff and the ADR — not the builder's summary — tells you whether it does.
 3. **Nothing ships from a dirty tree.** `git status` before `request system update` on the dev machine: a
    `path:` source builds whatever is on disk, committed or not.
-4. **Run the full check before merging.** `nix flake check` on the check host (the second machine, with KVM), green, before anything merges to `main` —
+4. **Run the full check before merging.** `nix flake check` on the check host (the dev machine, with KVM), green, before anything merges to `main` —
    GitHub's CI does not do it for you: it runs only for pull requests, by hand and at each release (ADR-030,
    amended). aarch64 is set aside until x86_64 is stable: not built, not tested.
 
@@ -156,13 +156,16 @@ Largely built (ROADMAP M4 has the detail: the flatpaks reconcile, rung 3 and syn
 - [ ] **⏹ audit** — light: the desktop's attack surface (what listens, what the portal grants).
 
 ### M5 — the agent (AI-LAYER.md)
-Only after M3's audit (done). The agent's safety is M3's; do not build it on the sudo broker.
-- [x] Doctor mode (built; experimental: no real model tried). *Test:* the agent's tools cannot write — a VM test that every tool is read-only
-      against the fence and the repo. **⏹ adversarial:** prompt-inject the doctor into proposing.
+Only after M3's audit (done). The agent's safety is M3's; do not build it on the sudo broker. Since
+2026-11-15 the agent's plan and its steps are `docs/HARNESS-AS-A-SYSTEM.md` (ADR-055): a session picks its next
+step there.
+- [x] Doctor mode (built 2026-11-07; **removed 2026-11-16**, ADR-055 phase 2: TorqOS writes no agent loop).
+      Its tools live on in `torq-mcp`. *Test:* the tools cannot write (`agent/src/tools.rs`'s unit tests;
+      `tests/agent-mcp.nix`).
 - [x] Proposals (built, non-GUI half; experimental). *Test:* scenario (a), "fix my wifi": the proposal, the approval, `commit
       confirmed`, the revert when the machine does not confirm. **⏹ adversarial.**
-- [x] Session trust (built, non-GUI half). *Test:* it never covers system tier; it expires; each change is ledgered.
-      **⏹ adversarial.**
+- [x] Session trust (built 2026-11-07; **removed 2026-11-16**, ADR-055 phase 2). *Test:* nothing applies an
+      agent's proposal without a person (`broker/tests/sessions.rs`, `tests/agent-proposals.nix`).
 - [ ] "Build me an application" (scenario b) and "watch while I try it" (scenario c). *Test:* each
       end to end in a VM. **⏹ review.**
 - [ ] **⏹ audit** — full, before anyone outside the project runs an agent.

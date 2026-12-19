@@ -169,6 +169,10 @@ pub fn set(tree: &Tree, s: &mut Settings, words: &[String]) -> Result<()> {
     for p in crate::nixos::packages_in(r.ty, &new) {
         tree.package(p).with_context(|| r.loc.join(" "))?;
     }
+    // The boot menu is the one way back from a configuration that does not start (KNOWN-GAPS 6n).
+    if r.loc == ["boot", "loader", "timeout"] && new == 0 {
+        bail!("boot loader timeout: 0 hides the boot menu, where an earlier configuration is chosen when the machine does not start; 1 is the shortest");
+    }
     if control_text(&mut r.loc.clone(), &new).is_some() {
         bail!("{}: a line break or another control character in a value: multi-line text goes in a config file", r.loc.join(" "));
     }
@@ -208,10 +212,30 @@ pub fn set(tree: &Tree, s: &mut Settings, words: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Whether `words`, exactly as written, name something that is set in the files: a place or a setting.
+/// It is how `delete` reaches what the system's settings no longer know (a setting TorqOS removed, left
+/// in a configuration that came from a repository or from before an update): what is in the files can
+/// always be taken out of them, and nothing can be set that way.
+pub fn holds(s: &Settings, words: &[String]) -> bool {
+    let Some((top, rest)) = words.split_first() else { return false };
+    let Some(mut at) = s.get(top) else { return false };
+    for k in rest {
+        match at.as_object().and_then(|o| o.get(k)) {
+            Some(v) => at = v,
+            None => return false,
+        }
+    }
+    true
+}
+
 /// `delete <words>`: a setting, a value of a list, or a whole place (`all`, checked by the caller).
-/// What is left empty above it goes too.
+/// What is left empty above it goes too. Words the system's settings do not know are deleted where the
+/// files hold exactly them (`holds`): the whole of what is there, never one value of it.
 pub fn delete(tree: &Tree, s: &mut Settings, words: &[String]) -> Result<()> {
-    let (loc, ty, values) = tree.locate(words)?;
+    let (loc, ty, values) = match tree.locate(words) {
+        Err(_) if holds(s, words) => (words.to_vec(), None, Vec::new()),
+        found => found?,
+    };
     if tree.fenced(&loc) {
         bail!("{}: not changeable in the configuration tree", loc.join(" "));
     }
@@ -235,6 +259,32 @@ pub fn delete(tree: &Tree, s: &mut Settings, words: &[String]) -> Result<()> {
         s.remove(top);
     }
     Ok(())
+}
+
+/// What `delete <words>` renumbered, as a sentence: the entries after one removed from a list without
+/// names each took the number before theirs, so a script that goes on by the old numbers changes the
+/// wrong entry (KNOWN-GAPS 6w). None if nothing moved.
+pub fn renumbered(tree: &Tree, before: &Settings, after: &Settings, words: &[String]) -> Option<String> {
+    let (loc, ..) = tree.locate(words).ok()?;
+    tree.item_positions(&loc).into_iter().find_map(|p| {
+        // How many entries the list numbered at `p` has.
+        let entries = |s: &Settings| {
+            let mut at = s.get(&loc[0])?;
+            for k in &loc[1..p] {
+                at = match at {
+                    Value::Array(a) => a.get(k.parse::<usize>().ok()?.checked_sub(1)?)?,
+                    v => v.get(k)?,
+                };
+            }
+            at.as_array().map(Vec::len)
+        };
+        let (i, was): (usize, usize) = (loc[p].parse().ok()?, entries(before)?);
+        if i >= was || entries(after).unwrap_or(0) >= was {
+            return None;
+        }
+        let list = loc[..p].join(" ");
+        Some(if i + 1 == was { format!("{list}: entry {was} is now {i}") } else { format!("{list}: entries {} to {was} are now {i} to {}", i + 1, was - 1) })
+    })
 }
 
 /// Remove `path` below `v` (with `what`: only those list elements, or that entry of a set). Whether
@@ -378,6 +428,21 @@ mod tests {
         assert_eq!(again, s);
     }
 
+    /// A list's value that is exactly a bracket comes back from `| display set` (KNOWN-GAPS 6q): it is
+    /// written inside brackets, where it is a value and not the list's own syntax.
+    #[test]
+    fn a_bracket_as_a_lists_value_comes_back_from_display_set() {
+        let t = tree();
+        let mut s = Settings::new();
+        set(&t, &mut s, &w(r#"services httpd virtualHosts example.com serverAliases [ "[" a "]" ]"#)).unwrap();
+        let shown = crate::tree::display_set_entries(&entries(&s));
+        let mut again = Settings::new();
+        for line in shown.lines() {
+            set(&t, &mut again, &w(line.strip_prefix("set ").unwrap())).unwrap_or_else(|e| panic!("{line}: {e:#}"));
+        }
+        assert_eq!(again, s, "{shown}");
+    }
+
     #[test]
     fn delete_takes_exactly_what_it_names() {
         let t = tree();
@@ -409,6 +474,10 @@ mod tests {
         assert!(format!("{:#}", set(&t, &mut s, &w("services httpd virtualHosts _x forceSSL true")).unwrap_err()).contains("the tree holds data only"));
         set(&t, &mut s, &w("environment etc motd-torq/x text hi")).unwrap();
         set(&t, &mut s, &w("systemd services myapp enable true")).unwrap();
+        s.clear();
+        let e = format!("{:#}", set(&t, &mut s, &w("boot loader timeout 0")).unwrap_err());
+        assert!(e.contains("0 hides the boot menu"), "{e}");
+        set(&t, &mut s, &w("boot loader timeout 1")).unwrap();
         s.clear();
         assert!(format!("{:#}", load([("nixos/x.json", b"[1]" as &[u8])]).unwrap_err()).contains("not a JSON object"));
         assert!(load([("nixos/x.json", b"{" as &[u8])]).is_err());

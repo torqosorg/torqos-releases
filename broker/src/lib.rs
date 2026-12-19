@@ -11,7 +11,9 @@
 #![forbid(dead_code)]
 
 pub mod agent;
+pub mod ask;
 pub mod backup;
+pub mod check;
 pub mod at;
 pub mod config;
 pub mod remote;
@@ -65,6 +67,8 @@ pub struct Broker {
     /// Restore an anchor system with that system's own commands and PATH
     /// (`<system>/etc/torq/broker.json`), not those the change being undone installed.
     anchor_settings: bool,
+    /// The accounts (`/etc/passwd`; tests: their own): where a person's home is, which their projects lie inside (ADR-062).
+    passwd: PathBuf,
     /// Where each person's password hash lives, outside the config repo (modules/accounts.nix).
     passwords_dir: PathBuf,
     /// What sets a password in the running system at once: `user:hash` lines on its input.
@@ -73,12 +77,25 @@ pub struct Broker {
     people: Vec<String>,
     /// What the agent may propose (ADR-041).
     agent_limits: agent::Limits,
+    /// Which repositories are the releases (/etc/torq/releases.json, modules/releases.nix; tests: their own).
+    releases_file: PathBuf,
+    /// Nix's own caches under the broker's HOME (`.cache/nix`), removed when Nix says one is damaged (None: never).
+    nix_cache: Option<PathBuf>,
+    /// The agent account this run acts for (ADR-051 3; `--agent`): None, a person or the machine.
+    agent: Option<String>,
     /// The backups the configuration declares, and where their keys are (ADR-038, backup.rs).
     backup: backup::Backups,
     /// Where the values of the secrets are, and what encrypts them (ADR-052, secrets.rs).
     secrets: secrets::Store,
+    /// How long a use of a secret waits for its person (ask.rs).
+    ask_wait: std::time::Duration,
     /// The config repo's remote, if the owner named one (ADR-036).
     remote: Option<String>,
+    /// What checks an agent's proposal before it is recorded (ADR-056, check.rs): `{tree}`. Empty: nothing does.
+    check_cmd: String,
+    /// How long one run of the checker may take, and how many seconds a proposal waits for its turn at it.
+    check_wait: std::time::Duration,
+    check_turn: u64,
 }
 
 /// The fields the broker reads back from an entry, each in the shape the broker writes: anything else
@@ -174,6 +191,14 @@ pub struct PendingConfirm {
     reason: String,
 }
 
+/// Whether proposal `p` is applied only by a person who has read it and says so, and never at a set time:
+/// one the ledger marks (`tainted`), and every proposal of an agent's whatever its mark says. A broker from
+/// before phase 2 of ADR-055 recorded an agent's proposal unmarked where its session had read nothing
+/// untrusted; one of those still waiting is an agent's all the same.
+pub fn read_first(p: &Entry) -> bool {
+    p.body.tainted || p.body.actor == "agent"
+}
+
 fn pending_confirm(entries: &[Entry]) -> Option<PendingConfirm> {
     let a = entries.iter().rev().find(|e| e.body.kind == "applied" && e.body.data.get("confirm").is_some())?;
     let seq = a.body.seq;
@@ -233,14 +258,103 @@ fn fill(template: &str, vars: &[(&str, &str)]) -> String {
     cmd
 }
 
+/// How much of one line of a build's stderr is looked at: Nix's SQLite error, with its file's path, is far shorter.
+const LINE_LOOKED_AT: usize = 4096;
+/// How long a build's stderr is still passed on after the build has ended: anything it left running may hold the
+/// pipe open for good, and the broker must not wait on that with its lock held.
+const STDERR_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether one line of Nix's says that a database of its own, under `within` ("(in '<cache>/"), is damaged, and that
+/// this ended it: Nix names the file in its SQLite errors, so the store's own database (/nix/var/nix/db) is never
+/// taken for a cache, and a fault Nix reports as "error (ignored)" and carries on past is not the build's failure.
+fn cache_damage_ended_it(line: &[u8], within: &str) -> bool {
+    let line = String::from_utf8_lossy(line);
+    line.contains(within) && !line.contains("(ignored)") && DAMAGE.iter().any(|m| line.contains(m))
+}
+
+/// What SQLite says (Nix puts its message in "<what>: <message> (in '<file>')": libnixstore's format string) of a
+/// database it cannot read: SQLITE_CORRUPT's, SQLITE_NOTADB's, and the one a damaged schema gives when the
+/// database is opened (all three strings are in the libsqlite3 Nix 2.34 links). Others it says (busy, full disk,
+/// I/O error) are not damage to the file, and are not here.
+const DAMAGE: &[&str] = &["database disk image is malformed", "file is not a database", "malformed database schema"];
+
+/// Whether a command that failed on a damaged cache may be run again: only if it did not change the system
+/// (the links to the running system and the system profile, `before` and `after` it, are the same).
+///
+/// Why the two links are enough (KNOWN-GAPS 6t). Only two commands reach this path (`run_again_if_cache_damaged`'s
+/// callers): `rebuild` (the rebuild setting) and `build_system` (the build setting). On a real machine both are the
+/// module's fixed settings (/etc/torq/broker.json, config.rs `REBUILD` and `BUILD`), never a caller's.
+/// - `BUILD` is one `nix build`: it adds store paths and makes the out-link `state/confirm-system` (a GC root). Run
+///   twice it does the same, so it is safe whatever the links say, and neither link can move.
+/// - `REBUILD` is `nix build` (store paths and a temporary link only), then `nix-env --set` (moves the system profile),
+///   then `switch-to-configuration switch` (activates; moves /run/current-system), each only after the one before
+///   succeeded (`&&`; test `the_default_rebuild_builds_then_sets_the_profile_then_switches`). So it has an effect
+///   beyond the store only after the profile has moved, and the profile link shows that. Where it does not move
+///   (the profile already holds that very system: `nix-env --set` makes no new generation for the same path), what
+///   is left is a `switch` to the system already current or already the boot default, which does the same
+///   again when run again. Nix's own cache is not touched by `nix-env` or by the switch, so a damaged-cache failure
+///   in practice comes from the build step, before any effect.
+/// A command set by hand (`--rebuild-cmd`, in tests, or a changed module option) is the owner's own; one that
+/// acts before it builds is told apart only by what the links show, and the module option says it must be safe to run twice.
+fn may_run_again(before: &(Option<PathBuf>, Option<PathBuf>), after: &(Option<PathBuf>, Option<PathBuf>)) -> bool {
+    before == after
+}
+
+/// Run `c`, its stderr passed on to the broker's own as it comes (bytes, so a progress line drawn with \r shows), and
+/// whether Nix said there that one of its caches under `cache` is damaged.
+fn watched(c: &mut Command, cache: Option<&Path>) -> std::io::Result<(std::process::Output, bool)> {
+    use std::io::Read as _;
+    let mut child = c.stderr(Stdio::piped()).spawn()?;
+    let err = child.stderr.take();
+    let within = cache.map(|p| format!("(in '{}/", p.display()));
+    let damaged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (seen, (ended, end)) = (damaged.clone(), std::sync::mpsc::channel());
+    std::thread::spawn(move || {
+        let mut to = std::io::stderr();
+        let (mut line, mut chunk) = (Vec::new(), [0u8; 8192]);
+        let look = |line: &[u8]| {
+            if within.as_deref().is_some_and(|w| cache_damage_ended_it(line, w)) {
+                seen.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        if let Some(mut err) = err {
+            loop {
+                let n = match err.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                // The broker's own stderr: if it is gone, there is nowhere left to say so.
+                let _ = to.write_all(&chunk[..n]);
+                for &b in &chunk[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        look(&line);
+                        line.clear();
+                    } else if line.len() < LINE_LOOKED_AT {
+                        line.push(b);
+                    }
+                }
+            }
+            look(&line);
+        }
+        // The broker may have stopped waiting already (STDERR_AFTER): then nobody is told, and nobody needs to be.
+        let _ = ended.send(());
+    });
+    let out = child.wait_with_output()?;
+    // Ended, or still held open by something the command left behind: either way the broker goes on.
+    let _ = end.recv_timeout(STDERR_AFTER);
+    Ok((out, damaged.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
 /// Another broker operation holds the lock: try again later. Its own type, so the CLI can say
-/// "busy" (exit 75) without matching error text.
+/// "busy" (exit 75) without matching error text. Its words are the whole of what is said.
 #[derive(Debug)]
 pub struct Busy(pub String);
 
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "another broker operation is running ({})", self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -275,6 +389,8 @@ pub struct Adoptable {
     pub ssh: bool,
     pub keyed: Vec<String>,
     pub files: Vec<String>,
+    /// Whether its tree turns development mode on (`torq.dev.enable`): adopted, this machine is one too.
+    pub dev: bool,
 }
 
 /// How the machine compares with its ledger. See `Broker::status`.
@@ -445,7 +561,13 @@ impl Lock {
                 return Ok(l);
             }
             if std::time::Instant::now() >= deadline {
-                return Err(Busy(if name == "broker.lock" { Self::busy(dir) } else { format!("{} is held", dir.join(name).display()) }).into());
+                return Err(Busy(match name {
+                    "broker.lock" => format!("another broker operation is running ({})", Self::busy(dir)),
+                    // Said to an agent, whose proposal waited its turn at the checker (ADR-056): no path of ours.
+                    "check.lock" => "another proposal is being checked: try again shortly".to_string(),
+                    _ => format!("another broker operation is running ({} is held)", dir.join(name).display()),
+                })
+                .into());
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -557,6 +679,19 @@ impl Pending {
 
 const PENDING_VERSION: u32 = 1;
 
+/// A proposal that passed everything it is judged by (`Broker::vet`), not yet recorded.
+struct Vetted {
+    diff: String,
+    files: Vec<String>,
+    /// What it does, as git writes it.
+    effect: String,
+    standing: Vec<String>,
+    cuts_off: Vec<String>,
+    tier: Tier,
+    /// An agent's: the id of the git tree it leaves (ADR-056). None: a person's, which they checked.
+    tree: Option<String>,
+}
+
 /// First-boot setup in flight (`Broker::set_up`), written to `state/setup.json` before the config
 /// repo gets its history and removed once change #1 is in the ledger. Setup switches before it
 /// ledgers: a broker that dies after the switch leaves a machine that boots its new system with no
@@ -615,13 +750,21 @@ impl Broker {
             exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("torq-broker")),
             boot_id_file: PathBuf::from("/proc/sys/kernel/random/boot_id"),
             anchor_settings: false,
+            passwd: PathBuf::from("/etc/passwd"),
             passwords_dir: PathBuf::from("/var/lib/torq/secrets/passwords"),
             password_cmd: "chpasswd -e".into(),
             people: Vec::new(),
             agent_limits: agent::Limits::default(),
+            releases_file: PathBuf::from(torq_wire::releases::FILE),
+            nix_cache: None,
+            agent: None,
             backup: backup::Backups::default(),
             secrets: secrets::Store::default(),
+            ask_wait: std::time::Duration::from_secs(ask::WAIT_SECONDS),
             remote: None,
+            check_cmd: String::new(),
+            check_wait: check::WAIT,
+            check_turn: check::TURN,
         }
     }
 
@@ -887,10 +1030,12 @@ impl Broker {
         for e in &list {
             shapes_ok(&e.body.data).with_context(|| format!("the repository's ledger, entry #{}", e.body.seq))?;
         }
-        // Nothing standing that a new machine would carry out for someone else: a trust grant not
-        // settled, or a commit at still waiting (the audit of 0.3.0). The old machine's are its own.
+        // Nothing standing that a new machine would carry out for someone else: a grant not settled
+        // (leave for an agent to use a secret; a grant of trust in proposals from before phase 2 of
+        // ADR-055 is none, and carries nothing out), or a commit at still waiting (the audit of 0.3.0).
+        // The old machine's are its own.
         if !session::unsettled(&list).is_empty() {
-            bail!("the repository's ledger has a trust grant still standing: refused");
+            bail!("the repository's ledger has a grant to an agent still standing: refused");
         }
         if !at::pending(&list).is_empty() {
             bail!("the repository's ledger has a commit at still waiting: refused");
@@ -966,6 +1111,7 @@ impl Broker {
             ssh,
             keyed,
             files,
+            dev: torq["dev"]["enable"] == json!(true),
         })
     }
 
@@ -1101,7 +1247,7 @@ impl Broker {
     pub fn snapshot_now(&self, approved_by: &str) -> Result<Entry> {
         let lock = Lock::acquire(&self.state_dir)?;
         if self.snapshot_cmd.is_empty() {
-            bail!("this machine does not take snapshots: its disk is not laid out for them, or `torq snapshots enable` is off");
+            bail!("this machine does not take snapshots: its disk is not laid out for them, or the setting `torq snapshots enable` is off");
         }
         let snapshot = self.take_snapshot(&lock, &Tier::System.to_string());
         if let Some(why) = snapshot["error"].as_str() {
@@ -1209,14 +1355,57 @@ impl Broker {
         })
     }
 
-    /// What the agent may propose (ADR-041): `torq.agent.mayPropose`, from broker.json.
+    /// Where the releases' setting is read from (a test's own; a machine's is /etc/torq/releases.json).
+    pub fn with_releases_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.releases_file = path.into();
+        self
+    }
+
+    /// Where Nix keeps its own caches for the broker's builds (`<HOME>/.cache/nix`; the broker clears XDG_*).
+    pub fn with_nix_cache(mut self, path: impl Into<PathBuf>) -> Self {
+        self.nix_cache = Some(path.into());
+        self
+    }
+
+    /// What checks an agent's proposal (ADR-056; config.rs `CHECK`), how long the broker waits for one run of
+    /// it, and how many seconds a proposal waits for its turn (check.rs `WAIT`, `TURN`).
+    pub fn with_check(mut self, cmd: impl Into<String>, wait: std::time::Duration, turn: u64) -> Self {
+        self.check_cmd = cmd.into();
+        self.check_wait = wait;
+        self.check_turn = turn;
+        self
+    }
+
+    /// What the agents may propose (ADR-041, ADR-051 3): which accounts are agents and whose
+    /// (`torq.agent.people`), and `torq.agent.mayPropose`, from broker.json.
     pub fn with_agent_limits(mut self, limits: &agent::Limits) -> Self {
         self.agent_limits = limits.clone();
         self
     }
 
+    /// The agent account this run acts for (`--agent`, which only the socket adds, from the kernel's
+    /// answer): an agent's proposal and session are that account's, judged by the person it serves.
+    pub fn as_agent(mut self, account: Option<&str>) -> Self {
+        self.agent = account.map(String::from);
+        self
+    }
+
+    /// The agent account this run acts for, and the person it serves; refused if it names none, or one
+    /// the broker's map does not.
+    pub fn acting_agent(&self) -> Result<(&str, &str)> {
+        let a = self.agent.as_deref().context("refused: an agent's request names its agent account (--agent)")?;
+        let p = self.agent_limits.serves(a).with_context(|| format!("refused: {a} is not an agent this machine names (torq.agent.people)"))?;
+        Ok((a, p))
+    }
+
     pub fn with_people(mut self, people: &[String]) -> Self {
         self.people = people.to_vec();
+        self
+    }
+
+    /// The accounts file a person's home is read from (tests: their own).
+    pub fn with_passwd(mut self, file: impl Into<PathBuf>) -> Self {
+        self.passwd = file.into();
         self
     }
 
@@ -1756,14 +1945,59 @@ impl Broker {
     /// (`policy::user_leaf_ok`), at most `USER_DATA_MAX` bytes. Deleting one is always fine. The
     /// NixOS module reading the file is still the authority on what the data means; this makes sure
     /// it is the right kind of data, refused now rather than failing the rebuild.
-    fn check_user_data(&self, diff_path: &Path, files: &[String]) -> Result<()> {
+    /// What it gives back: each secret of a person's own rules the change newly makes `without-asking`
+    /// (`users/<p>/secrets.json: <name>`), which a person's own apply asks their password for (socket.rs).
+    fn check_user_data(&self, diff_path: &Path, files: &[String]) -> Result<Vec<String>> {
         let (paths, most) = Self::data_files(files);
         if paths.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let mut standing = Vec::new();
         for (path, file) in self.repo.proposed_files(diff_path, &paths, most)? {
             if let Some(f) = file {
                 Self::data_ok(&path, &f)?;
+                if path == torq_wire::secrets::SYSTEM_RULES {
+                    self.system_rules_name_real_agents(&path, &f.content)?;
+                }
+                if let Some(person) = path.strip_prefix("users/").and_then(|r| r.strip_suffix(&format!("/{}", torq_wire::projects::FILE))) {
+                    self.projects_in_home(&path, person, &f.content)?;
+                }
+                if path.rsplit('/').next() == Some(torq_wire::secrets::PERSON_RULES) {
+                    let head = self.repo.file_at("HEAD", &path, torq_wire::secrets::MAX_FILE)?;
+                    standing.extend(torq_wire::secrets::standing_added(head.as_ref().map(|h| h.content.as_slice()), Some(&f.content)).into_iter().map(|n| format!("{path}: {n}")));
+                }
+            }
+        }
+        Ok(standing)
+    }
+
+    /// A person's projects (ADR-062 1), as a change leaves them, each a folder inside that person's own home (as the
+    /// accounts say it): not the home itself, not a hidden folder of it, and not another person's. A person no
+    /// account names has no home to give a folder of.
+    fn projects_in_home(&self, path: &str, person: &str, content: &[u8]) -> Result<()> {
+        let passwd = fs::read_to_string(&self.passwd).with_context(|| format!("reading {}", self.passwd.display()))?;
+        let home = passwd.lines().find_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            (f.len() >= 7 && f[0] == person).then(|| f[5].to_string())
+        });
+        let home = home.filter(|h| torq_wire::projects::folder_ok(h)).with_context(|| format!("refused: {path}: {person} has no home on this machine to give a folder of"))?;
+        torq_wire::projects::parse(content, Some(&home)).map(drop).map_err(|why| anyhow::anyhow!("refused: {path}: {why}"))
+    }
+
+    /// The system's secrets' rules, as a change leaves them, give a secret only to agent accounts the broker's map
+    /// has: a name with none (a typo, a person with no agent) is refused, so that a person given that name later
+    /// does not inherit the secret. Only what the change adds is judged — a secret's agent not already its own at
+    /// HEAD — so names whose agents have since left never wedge the file: each comes out as a change of its own, and
+    /// other edits go through beside them. Not at an undo, which brings back what was there.
+    fn system_rules_name_real_agents(&self, path: &str, content: &[u8]) -> Result<()> {
+        let rules = torq_wire::secrets::parse(content).map_err(|why| anyhow::anyhow!("refused: {path}: {why}"))?;
+        // What HEAD has, as it is read; a file there no one could read gives nothing already granted.
+        let head = self.repo.file_at("HEAD", path, torq_wire::secrets::MAX_FILE)?.and_then(|f| torq_wire::secrets::parse(&f.content).ok()).unwrap_or_default();
+        let prefix = format!("{}-", torq_wire::secrets::AGENT);
+        for (name, r) in &rules {
+            let had = |a: &String| head.get(name).is_some_and(|h| h.actors.contains(a));
+            if let Some(a) = r.actors.iter().find(|a| a.starts_with(&prefix) && !had(a) && self.agent_limits.serves(a).is_none()) {
+                bail!("refused: {path}: secret {name}: {a} is no agent this machine has (the setting `torq agent people` names who has one)");
             }
         }
         Ok(())
@@ -1803,6 +2037,13 @@ impl Broker {
             return torq_wire::secrets::parse(&f.content).map(drop).map_err(|why| anyhow::anyhow!("refused: {path}: {why}"));
         }
         let leaf = path.rsplit('/').next().unwrap_or_default();
+        // A person's projects (ADR-062 1): what is wrong with them, said.
+        if leaf == torq_wire::projects::FILE {
+            if f.mode != "100644" || f.size > policy::user_leaf_max(leaf) {
+                bail!("refused: {path} must be a regular file of at most {} KiB", policy::user_leaf_max(leaf) / 1024);
+            }
+            return torq_wire::projects::parse(&f.content, None).map(drop).map_err(|why| anyhow::anyhow!("refused: {path}: {why}"));
+        }
         let data = f.mode == "100644"
             && f.size <= policy::user_leaf_max(leaf)
             && serde_json::from_slice::<serde_json::Value>(&f.content).is_ok_and(|v| policy::user_leaf_ok(leaf, &v))
@@ -1822,11 +2063,11 @@ impl Broker {
         Ok(())
     }
 
-    /// The agent's change in `diff_path` (touching `files`) judged (ADR-041) — each file as HEAD has
+    /// Agent account `agent`'s change in `diff_path` (touching `files`) judged (ADR-041, ADR-051 3) — each file as HEAD has
     /// it and as the change leaves it, read as JSON; a file that is not JSON is no setting, and never
     /// the agent's: why it may not be proposed (Err), or the settings it changes that could lose the
     /// network or the screen (Ok; empty: none), which a person applies as a commit confirmed (ADR-042, 6).
-    fn agent_check(&self, diff_path: &Path, files: &[String]) -> Result<std::result::Result<Vec<String>, String>> {
+    fn agent_check(&self, agent: &str, diff_path: &Path, files: &[String]) -> Result<std::result::Result<Vec<String>, String>> {
         const MAX: u64 = 1 << 20;
         let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).ok();
         let mut touched = Vec::new();
@@ -1850,7 +2091,7 @@ impl Broker {
             };
             touched.push(agent::Touched { path, before, after });
         }
-        Ok(match agent::refusal(&self.agent_limits, &touched) {
+        Ok(match agent::refusal(&self.agent_limits, agent, &touched) {
             Some(why) => Err(why),
             None => Ok(agent::cuts_off(&touched)),
         })
@@ -1869,33 +2110,107 @@ impl Broker {
         self.propose_in(base, diff_path, reason, actor, tainted, None)
     }
 
-    /// `propose_on`, naming the agent's `session` (session.rs): an agent's proposal is tainted as
-    /// the broker's record of its session says — `tainted` (the caller's word) only adds to it — and
-    /// one that names no session is tainted.
+    /// `propose_on`, naming the agent's `session` (session.rs): an agent's proposal is always tainted —
+    /// it waits for a person, who reads it — and carries what its session reported reading; a person's
+    /// is tainted only if `tainted` says so (the caller's word).
     pub fn propose_in(&self, base: Option<&str>, diff_path: &Path, reason: &str, actor: Actor, tainted: bool, session: Option<&str>) -> Result<Entry> {
-        let _l = Lock::acquire(&self.state_dir)?;
-        session::settle_trust(self)?;
+        let mut lock = Some(Lock::acquire(&self.state_dir)?);
         let judged = session::judge(self, actor, tainted, session);
         let tainted = judged.as_ref().map_or(true, |j| j.0);
-        let proposed = judged.and_then(|(t, cited)| self.propose_locked(base, diff_path, reason, actor, t, cited));
+        let proposed = judged.and_then(|(t, cited)| match actor {
+            // An agent's is checked before it is recorded (ADR-056), the lock let go meanwhile.
+            Actor::Agent => self.propose_checked(&mut lock, base, diff_path, reason, session),
+            _ => self.vet(base, diff_path, reason, actor).and_then(|v| self.record_proposal(v, base, reason, actor, t, cited, None)),
+        });
         // Its session's record notes it, for what the agent is told it did (session.rs).
         if let (Ok(e), Some(id)) = (&proposed, session) {
             // (Only for telling: the proposal and what its session read are in the ledger already.)
-            let _ = session::cite(self, id, e.body.seq, None);
+            let _ = session::cite(self, id, e.body.seq);
         }
         // Every refusal of the agent's is on the record, whatever refused it — the forbidden paths,
-        // bad data, a diff that does not apply, the list (the audit of ADR-041): an agent that tries
-        // is seen trying. (Busy is not a refusal: nothing was looked at.)
-        if actor == Actor::Agent {
-            if let Err(e) = &proposed {
+        // bad data, a diff that does not apply, the list, the check (the audit of ADR-041): an agent that
+        // tries is seen trying. (Busy is not a refusal: nothing was looked at, or — the lock not had
+        // again after a check — nothing can be written.)
+        if actor == Actor::Agent && lock.is_some() {
+            if let Some(e) = proposed.as_ref().err().filter(|e| e.downcast_ref::<Busy>().is_none()) {
                 let _ = self.record_refusal(diff_path, reason, tainted, &format!("{e:#}"));
             }
         }
         proposed
     }
 
+    /// An agent's proposal (ADR-056): vetted, checked, vetted again, recorded. `lock` is the broker's, held
+    /// on entry; it is let go while the checker runs (an evaluation takes a quarter of a minute, and may
+    /// take minutes: nothing else of the machine waits on it) and taken again before anything is written.
+    /// On return it is None only if it could not be had again (busy).
+    ///
+    /// The order is the guard. A change the policy refuses never reaches the checker: the first vetting
+    /// is everything a proposal is judged by, and only what passed it is given a tree. An agent that has
+    /// had its refusals for the hour starts no check, so checks are bounded as refusals are. And what is
+    /// recorded is what was checked: after the check everything is judged again from scratch, on the
+    /// configuration as it then is, and the tree must be the same one.
+    fn propose_checked(&self, lock: &mut Option<Lock>, base: Option<&str>, diff_path: &Path, reason: &str, session: Option<&str>) -> Result<Entry> {
+        let tree = self.vet(base, diff_path, reason, Actor::Agent)?.tree.context("an agent's change has no tree")?;
+        let (account, _) = self.acting_agent()?;
+        if self.recent_refusals(&self.ledger.read_all()?, Some(account)) >= AGENT_REFUSALS_AN_HOUR {
+            bail!("refused: {AGENT_REFUSALS_AN_HOUR} of this agent's changes were refused in the last hour: no more are checked until some of that hour has passed");
+        }
+        let head = self.repo.head()?;
+        *lock = None;
+        let checked = self.check(&tree, &head);
+        *lock = Some(Lock::acquire(&self.state_dir)?);
+        let checked = match checked? {
+            check::Said::NotValid(why) => bail!("refused: with this change the configuration is not valid: {why}"),
+            check::Said::Valid(warnings) => json!({ "tree": tree, "result": "valid", "warnings": warnings }),
+            check::Said::Nothing(why) => json!({ "tree": tree, "result": "not checked", "why": why }),
+        };
+        let (tainted, cited) = session::judge(self, Actor::Agent, true, session)?;
+        let vetted = self.vet(base, diff_path, reason, Actor::Agent)?;
+        if vetted.tree.as_deref() != Some(tree.as_str()) {
+            bail!("refused: the change is not the one that was checked: propose it again");
+        }
+        self.record_proposal(vetted, base, reason, Actor::Agent, tainted, cited, Some(checked))
+    }
+
+    /// The check of `tree` (an agent's change on the configuration at commit `head`), one at a time. Not
+    /// valid only if the same checker, asked in this same check, finds the configuration as it is valid:
+    /// where checking cannot work (no checker, the account kept from the Nix daemon, a source it cannot
+    /// read, a daemon that is down, a full disk) a change is recorded as not checked, never refused for
+    /// it. Nothing of an earlier check is kept: that the configuration was valid a while ago says nothing
+    /// of what the checker can do now, so every change found not valid costs a second run (they are
+    /// bounded as refusals are). Each run has its own time, so a change slow to fail leaves the
+    /// configuration as it is the whole of its own.
+    fn check(&self, tree: &str, head: &str) -> Result<check::Said> {
+        if self.check_cmd.trim().is_empty() {
+            return Ok(check::Said::Nothing("this machine has no checker"));
+        }
+        if !check::tree_id(tree) {
+            bail!("the change's tree has no id the checker takes: {tree:?}");
+        }
+        let _one = Lock::acquire_named(&self.state_dir, "check.lock", self.check_turn)?;
+        let run = |tree: &str| check::run(&fill(&self.check_cmd, &[("tree", tree)]), std::time::Instant::now() + self.check_wait);
+        let said = run(tree);
+        if !matches!(said, check::Said::NotValid(_)) {
+            return Ok(said);
+        }
+        let base_valid = self.repo.tree_of(head).is_ok_and(|t| check::tree_id(&t) && matches!(run(&t), check::Said::Valid(_)));
+        Ok(if base_valid { said } else { check::Said::Nothing(check::NOT_NOW) })
+    }
+
+    /// How many of agent account `account`'s refusals the ledger holds from the last hour (None: those of
+    /// a proposal as an agent that named no account).
+    fn recent_refusals(&self, entries: &[Entry], account: Option<&str>) -> usize {
+        let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+        entries
+            .iter()
+            .filter(|e| e.body.kind == "refused" && e.body.actor == "agent" && e.body.data["agent"] == json!(account))
+            .filter(|e| chrono::DateTime::parse_from_rfc3339(&e.body.ts).is_ok_and(|t| t > hour_ago))
+            .count()
+    }
+
     /// The agent's refusals, ledgered (kind `refused`): why, the diff's hash, its reason shortened —
-    /// never the diff. At most `AGENT_REFUSALS_AN_HOUR` an hour: past that they are turned away
+    /// never the diff, and which agent account (ADR-051 3). At most `AGENT_REFUSALS_AN_HOUR` an hour for
+    /// each agent: past that its refusals are turned away
     /// without an entry each, so that refusals cannot fill the ledger.
     fn record_refusal(&self, diff_path: &Path, reason: &str, tainted: bool, why: &str) -> Result<()> {
         let entries = self.ledger.read_all()?;
@@ -1904,13 +2219,7 @@ impl Broker {
         if entries.first().is_none_or(|e| e.body.kind != "init") {
             return Ok(());
         }
-        let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
-        let recent = entries
-            .iter()
-            .filter(|e| e.body.kind == "refused" && e.body.actor == "agent")
-            .filter(|e| chrono::DateTime::parse_from_rfc3339(&e.body.ts).is_ok_and(|t| t > hour_ago))
-            .count();
-        if recent >= AGENT_REFUSALS_AN_HOUR {
+        if self.recent_refusals(&entries, self.agent.as_deref()) >= AGENT_REFUSALS_AN_HOUR {
             return Ok(());
         }
         let mut diff = Vec::new();
@@ -1926,7 +2235,7 @@ impl Broker {
             tier: Tier::System.to_string(),
             tainted,
             reason: if reason.trim().is_empty() { "(no reason)".into() } else { reason },
-            data: json!({ "diff_sha256": hex::encode(Sha256::digest(&diff)), "why": one_line(why, 1000) }),
+            data: json!({ "diff_sha256": hex::encode(Sha256::digest(&diff)), "why": one_line(why, 1000), "agent": self.agent }),
         })?;
         Ok(())
     }
@@ -1946,7 +2255,61 @@ impl Broker {
         };
         let old = lock_at(before)?;
         let new = lock_at(commit)?;
+        // The lock as it was, byte for byte: nothing of it to check. Any other change to it, of whatever part (a
+        // node's `locked`, its `original`, its `inputs`, the root's inputs, a node added), is looked at below.
+        if old == new {
+            return Ok(());
+        }
+        // Which inputs are the releases (ADR-028, amended 2026-11-12). Every TorqOS machine has the setting
+        // (modules/releases.nix writes it, always): one that cannot be read, or is gone, is no setting with no
+        // releases in it, so nothing that changes the lock goes ahead without it.
+        let releases = fs::read_to_string(&self.releases_file)
+            .map_err(|e| e.to_string())
+            .and_then(|s| torq_wire::releases::Releases::parse(&s))
+            .map_err(|why| anyhow::anyhow!("refused: which inputs are TorqOS's releases cannot be read ({}: {why}), so no change to the software is applied", self.releases_file.display()))?;
+        // A lock whose `original` names the releases but whose `locked` takes TorqOS from elsewhere: Nix compares
+        // flake.nix with `original` only and builds `locked`, so the machine's source would read as the releases
+        // while it builds something no key signed. Looked at: each node that differs in any way from the old lock's
+        // (or is new), and the node the root's `torq` input resolves to however it is named, whether it changed or
+        // not. If it names the releases, its `locked` must be the releases. (A source honestly moved away moves
+        // `original` and flake.nix too: not this.)
+        let parse = |t: &str| -> Result<serde_json::Value> { if t.trim().is_empty() { Ok(serde_json::Value::Null) } else { Ok(serde_json::from_str(t)?) } };
+        let (old_lock, new_lock) = (parse(&old).context("reading the old flake.lock")?, parse(&new).context("reading the new flake.lock")?);
+        let mut look: std::collections::BTreeSet<String> = new_lock["nodes"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, node)| old_lock["nodes"][name.as_str()] != **node)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let root = new_lock["root"].as_str().unwrap_or("root");
+        if new_lock["nodes"][root]["inputs"].get("torq").is_some() {
+            // A `torq` input that leads nowhere (a missing node, a path that does not resolve or goes round): not a
+            // lock that can be judged, so refused, not passed by.
+            let torq_node = inputs::resolve(&new_lock, "torq").context("refused: the lock's torq input does not lead to a node of the lock")?;
+            look.insert(torq_node);
+        }
+        for name in &look {
+            let node = &new_lock["nodes"][name.as_str()];
+            // (A changed `locked` that is the releases in another form, a tarball, is refused just below, in its own
+            // words. An unchanged one is left as it is: it was taken as it was, and refusing it would leave the machine
+            // unable to change anything.)
+            if releases.names(&node["original"]) && releases.verdict(&node["locked"]) == torq_wire::releases::Verdict::Other {
+                bail!("refused: {name}: the lock names TorqOS's releases but takes TorqOS from elsewhere (its `locked` is not the releases as git): what would be built is not what the release key signed");
+            }
+        }
+        // The inputs whose `locked` changed: what is fetched again, and checked against the release key.
         let changes = inputs::changed(&old, &new)?;
+        // The releases in a form not bound to a commit the key signed (a tarball): refused before anything is
+        // fetched; the releases as git: checked below, at their address now.
+        let mut signed = vec![];
+        for (name, locked) in &changes {
+            match releases.verdict(locked) {
+                torq_wire::releases::Verdict::Other => {}
+                torq_wire::releases::Verdict::Release(rev) => signed.push((name.clone(), rev)),
+                torq_wire::releases::Verdict::Refused(why) => bail!("refused: {name}: {why}"),
+            }
+        }
         let fetch = inputs::to_fetch(&changes);
         if !fetch.is_empty() {
             let file = self.state_dir.join("inputs.json");
@@ -1967,10 +2330,13 @@ impl Broker {
                 bail!("refused: flake.lock names {} by a hash that is not what its rev fetches: it would build other source than it says", bad.join(", "));
             }
         }
-        let releases = fs::read_to_string(inputs::RELEASES).ok().and_then(|s| inputs::releases_repo(&s));
-        for (name, locked) in changes.iter().filter(|(_, l)| inputs::is_release(l, releases.as_deref())) {
-            let rev = locked["rev"].as_str().filter(|r| inputs::rev_ok(r)).with_context(|| format!("refused: {name} names no release"))?;
-            self.release_signed(releases.as_deref().unwrap_or_default(), rev).with_context(|| format!("refused: {name}'s release {}", &rev[..12]))?;
+        // The releases at their address now or an earlier one (a machine installed before they moved names that):
+        // the same repository, so the same check, done at their address now.
+        for (name, rev) in &signed {
+            if !inputs::rev_ok(rev) {
+                bail!("refused: {name} names no release");
+            }
+            self.release_signed(&releases.fetch_url(), rev).with_context(|| format!("refused: {name}'s release {}", &rev[..12]))?;
         }
         Ok(())
     }
@@ -2066,7 +2432,10 @@ impl Broker {
         out.into_iter().collect()
     }
 
-    fn propose_locked(&self, base: Option<&str>, diff_path: &Path, reason: &str, actor: Actor, tainted: bool, session: Option<serde_json::Value>) -> Result<Entry> {
+    /// Everything a proposal is judged by before it is recorded: the limits on an agent's, the base, the
+    /// diff read once and applied to a scratch index, the data files, the agent's list, the tiers. Nothing
+    /// is written but the scratch copy and index (and, for an agent's, the tree's objects in the repo).
+    fn vet(&self, base: Option<&str>, diff_path: &Path, reason: &str, actor: Actor) -> Result<Vetted> {
         self.refuse_if_interrupted()?;
         // An agent always says what it prepared its change against: without a base, a diff applies on
         // top of whatever the configuration has become (second audit, M2; KNOWN-GAPS 6g).
@@ -2080,8 +2449,11 @@ impl Broker {
             bail!("refused: the reason is one line of text (no line breaks or control characters), not empty");
         }
         if actor == Actor::Agent {
+            // Which agent, and whose (ADR-051 3): none the broker's map names proposes anything.
+            let (account, _) = self.acting_agent()?;
             // Short, and not many waiting at once: the agent cannot fill the ledger, or bury one
-            // proposal under others (the audit of ADR-041).
+            // proposal under others (the audit of ADR-041) — each agent its own count, so that one
+            // person's agent cannot crowd out another's.
             if reason.chars().count() > AGENT_REASON_MAX {
                 bail!("refused: the agent's reason is at most {AGENT_REASON_MAX} characters");
             }
@@ -2090,22 +2462,31 @@ impl Broker {
             // a head that has moved on, if they would still do there exactly what was shown — judged as
             // apply judges it. Not by base alone: the desktop's own saves move the head every quarter of
             // an hour, and each would empty the count (the review of the desktop line, 2026-11-10).
-            // Newest first, no further than the limit, and among the newest AGENT_WAITING_LOOK not yet
+            // Each agent account its own count (ADR-051 3). Newest first, no further than the limit, and
+            // among the newest AGENT_WAITING_LOOK of its own not yet
             // applied: each one judged costs git runs under the lock, and the dead ones of a machine's
             // whole life are not judged again on every proposal. Older ones pass out of the count only
             // as newer ones stop being able to land, which takes a person's commits (the review).
+            // Done is applied or declined. A failed apply is not: a person may apply it again (ADR-008), so
+            // it waits like any other (the review of Decline).
             let done: std::collections::HashSet<u64> = entries
                 .iter()
-                .filter(|e| matches!(e.body.kind.as_str(), "applied" | "apply_failed"))
+                .filter(|e| matches!(e.body.kind.as_str(), "applied" | "declined"))
                 .filter_map(|e| e.body.data["proposal"].as_u64())
                 .collect();
-            let mut waiting = 0;
-            for p in entries
+            let mine: Vec<&Entry> = entries
                 .iter()
                 .rev()
-                .filter(|p| p.body.kind == "proposal" && p.body.actor == "agent" && !done.contains(&p.body.seq))
-                .take(AGENT_WAITING_LOOK)
-            {
+                .filter(|p| p.body.kind == "proposal" && p.body.actor == "agent" && p.body.data["agent"].as_str() == Some(account) && !done.contains(&p.body.seq))
+                .collect();
+            // However many of them could land: at most AGENT_WAITING_LOOK not done, so that the window below
+            // always holds every one of them — dying proposals (a file the desktop saves, say) can never push
+            // the live ones out of it (the review of Decline). A person declines the dead ones to go on.
+            if mine.len() >= AGENT_WAITING_LOOK {
+                bail!("refused: {} of the agent's proposals are neither applied nor declined (at most {AGENT_WAITING_LOOK}): decline those that will not be applied", mine.len());
+            }
+            let mut waiting = 0;
+            for p in mine.into_iter().take(AGENT_WAITING_LOOK) {
                 if self.could_still_land(p)? {
                     waiting += 1;
                     if waiting >= AGENT_WAITING_MAX {
@@ -2147,18 +2528,16 @@ impl Broker {
         }
         // Classify exactly the bytes that go into the ledger: the caller's file is read once and
         // could change between two reads.
-        let copy = self.state_dir.join("proposing.diff");
-        fs::write(&copy, &diff)?;
-        let checked = self.repo.diff_files(&copy).and_then(|files| {
-            self.check_user_data(&copy, &files)?;
+        let copy = DropFile(self.state_dir.join("proposing.diff"));
+        fs::write(&copy.0, &diff)?;
+        let (files, judged, effect, standing) = self.repo.diff_files(&copy.0).and_then(|files| {
+            let standing = self.check_user_data(&copy.0, &files)?;
             // The agent's proposals: only what its list allows (ADR-041), judged by what changes.
-            let judged = if actor == Actor::Agent { self.agent_check(&copy, &files)? } else { Ok(vec![]) };
+            let judged = if actor == Actor::Agent { self.agent_check(self.acting_agent()?.0, &copy.0, &files)? } else { Ok(vec![]) };
             // What it does, as git writes it: what a person is shown before applying it.
-            let effect = self.repo.proposal_effect(&copy)?;
-            Ok((files, judged, effect))
-        });
-        let _ = fs::remove_file(&copy);
-        let (files, judged, effect) = checked?;
+            let effect = self.repo.proposal_effect(&copy.0)?;
+            Ok((files, judged, effect, standing))
+        })?;
         if files.is_empty() {
             bail!("diff changes no files");
         }
@@ -2170,6 +2549,16 @@ impl Broker {
             Err(why) => bail!("refused: {why}"),
             Ok(c) => c,
         };
+        // Last, when nothing above refused it: the tree an agent's change leaves, which is what the
+        // checker is given (ADR-056) — never the diff, and never anything the policy turned away.
+        let tree = if actor == Actor::Agent { Some(self.repo.proposal_tree(&copy.0)?) } else { None };
+        Ok(Vetted { diff, files, effect, standing, cuts_off, tier, tree })
+    }
+
+    /// A vetted proposal recorded: its texts kept, its entry appended. `check`: what the check of an
+    /// agent's found (ADR-056).
+    fn record_proposal(&self, v: Vetted, base: Option<&str>, reason: &str, actor: Actor, tainted: bool, session: Option<serde_json::Value>, check: Option<serde_json::Value>) -> Result<Entry> {
+        let Vetted { diff, files, effect, standing, cuts_off, tier, tree: _ } = v;
         let mut data = json!({
             "files": files,
             "diff_sha256": self.keep_proposal_text(&diff)?,
@@ -2181,8 +2570,22 @@ impl Broker {
         if let Some(s) = session {
             data["session"] = s;
         }
+        // Which agent proposed it, and for whom.
+        if actor == Actor::Agent {
+            let (account, person) = self.acting_agent()?;
+            data["agent"] = account.into();
+            data["agent_for"] = person.into();
+        }
         if !cuts_off.is_empty() {
             data["cuts_off"] = cuts_off.into();
+        }
+        // What of it newly lets the agent use a secret without asking: its apply asks a password.
+        if !standing.is_empty() {
+            data["standing"] = standing.into();
+        }
+        // Whether it was checked first, on which tree, and what the check found.
+        if let Some(c) = check {
+            data["check"] = c;
         }
         self.ledger.append(NewEntry { actor: actor.to_string(), approved_by: None, kind: "proposal".into(), tier: tier.to_string(), tainted, reason: reason.into(), data })
     }
@@ -2257,7 +2660,9 @@ impl Broker {
             return Ok(false);
         }
         let Ok(files) = self.repo.diff_files(&tmp.0) else { return Ok(false) };
-        Ok(matches!(self.agent_check(&tmp.0, &files), Ok(Ok(_))))
+        // Judged as the agent that proposed it (ADR-051 3), as apply judges it.
+        let by = p.body.data["agent"].as_str().unwrap_or_default();
+        Ok(matches!(self.agent_check(by, &tmp.0, &files), Ok(Ok(_))))
     }
 
     fn find_child(&self, kind: &str, key: &str, seq: u64) -> Result<Option<Entry>> {
@@ -2535,7 +2940,17 @@ impl Broker {
         if cmd.contains("{flake}") {
             cmd = cmd.replace("{flake}", &shell_quote(&self.flake_at(rev)?));
         }
-        self.run_shell(lock, "rebuild", &cmd)
+        // Run again only if Nix failed on its cache: the default command builds, then sets the profile and switches,
+        // each only after the one before succeeded, so a build that failed so never switched.
+        let out = self.run_again_if_cache_damaged("rebuild", || {
+            let mut c = self.shell(lock, &cmd)?;
+            c.stdout(Stdio::from(std::io::stderr().as_fd().try_clone_to_owned()?));
+            Ok(c)
+        })?;
+        if !out.status.success() {
+            bail!("rebuild command failed ({}): {cmd}", out.status);
+        }
+        Ok(())
     }
 
     /// The configuration to build: the config repo at commit `rev` (`{flake}`), not its working tree —
@@ -2578,18 +2993,46 @@ impl Broker {
         Ok(())
     }
 
-    /// The same, returning what the command prints on stdout.
+    /// The build command (`build_system`), returning what it prints on stdout: the system's path.
     fn run_command_output(&self, lock: &Lock, what: &str, template: &str, vars: &[(&str, &str)]) -> Result<String> {
         let cmd = fill(template, vars);
-        let out = self.shell(lock, &cmd)?.stderr(Stdio::inherit()).output().with_context(|| format!("running {what}"))?;
+        let out = self.run_again_if_cache_damaged(what, || {
+            let mut c = self.shell(lock, &cmd)?;
+            c.stdout(Stdio::piped());
+            Ok(c)
+        })?;
         if !out.status.success() {
             bail!("{what} command failed ({}): {cmd}", out.status);
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    fn run_shell(&self, lock: &Lock, what: &str, cmd: &str) -> Result<()> {
-        self.run_command_in(lock, what, cmd, &[], None)
+    /// Run a command; if it failed because Nix found one of its own caches damaged, remove them and run it once
+    /// more (KNOWN-GAPS 6t). Nix writes those caches (the broker's HOME's `.cache/nix`) without waiting for the
+    /// disk, so a power cut mid-build can leave one damaged, and every build after would fail on it. They are
+    /// only caches: Nix makes them again. The store's own database is never touched.
+    ///
+    /// Not run again if it already changed the system (the running system or the system profile is another
+    /// than before it ran): a command set by hand that switches before it builds would otherwise switch twice.
+    /// The damaged cache is removed all the same, so that the next attempt starts clean, and the failure stands.
+    fn run_again_if_cache_damaged(&self, what: &str, command: impl Fn() -> Result<Command>) -> Result<std::process::Output> {
+        let cache = self.nix_cache.as_deref();
+        let before = self.system_links();
+        let (out, damaged) = watched(&mut command()?, cache).with_context(|| format!("running {what}"))?;
+        let Some(cache) = cache.filter(|_| damaged && !out.status.success()) else { return Ok(out) };
+        let again = may_run_again(&before, &self.system_links());
+        let said = if again { "removing it and running" } else { "removing it, but not running" };
+        eprintln!("torq-broker: Nix's cache {} is damaged (a power cut during a build can do that): {said} {what} again{}", cache.display(), if again { "" } else { " (it had already changed the system)" });
+        fs::remove_dir_all(cache).with_context(|| format!("removing Nix's damaged cache {}", cache.display()))?;
+        if !again {
+            return Ok(out);
+        }
+        Ok(watched(&mut command()?, None).with_context(|| format!("running {what} again"))?.0)
+    }
+
+    /// Where the running system and the system profile point now: a command that switched has changed one.
+    fn system_links(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        (fs::read_link(&self.current_system).ok(), fs::read_link(&self.system_profile).ok())
     }
 
     /// `sh -c cmd` holding the broker lock through its stdin (see `Lock::for_child`).
@@ -2653,8 +3096,8 @@ impl Broker {
     }
 
     /// Apply under a lock already held; `scheduled`: what applies it with no person there — the `commit
-    /// at` schedule this is the run of (at.rs), or the trust it is applied under (session.rs).
-    fn apply_locked(&self, lock: &Lock, proposal_seq: u64, approved_by: &str, confirm_tainted: bool, confirm: Option<u32>, scheduled: Option<(&str, u64)>) -> Result<Entry> {
+    /// at` schedule this is the run of (at.rs).
+    fn apply_locked(&self, lock: &Lock, proposal_seq: u64, approved_by: &str, confirm_tainted: bool, confirm: Option<u32>, scheduled: Option<u64>) -> Result<Entry> {
         self.reconcile_locked(lock, approved_by)?;
         self.refuse_unledgered_head()?;
         // An outside `nixos-rebuild` switching now would interleave with this one, and the system
@@ -2696,10 +3139,16 @@ impl Broker {
         if self.find_child("applied", "proposal", proposal_seq)?.is_some() {
             bail!("proposal {proposal_seq} was already applied");
         }
-        if p.body.tainted && !confirm_tainted {
+        // Declined by a person (ADR-051, amended): never applied, by any path — a person's apply, a
+        // commit confirmed, or a scheduled commit's run.
+        if let Some(d) = self.find_child("declined", "proposal", proposal_seq)? {
+            bail!("refused: proposal {proposal_seq} was declined by {} (#{}): it is never applied; propose it again", d.body.approved_by.as_deref().unwrap_or("a person"), d.body.seq);
+        }
+        if read_first(&p) && !confirm_tainted {
             bail!(
-                "proposal {proposal_seq} came from a session that read untrusted content; \
-                 re-run with explicit per-step confirmation (--confirm-tainted)"
+                "proposal {proposal_seq} is an agent's, or was made from untrusted text: it is applied only by \
+                 someone who has read it and says so (--confirm-tainted; torqcli's `request system apply \
+                 {proposal_seq}` shows it and asks)"
             );
         }
         let diff = self.proposal_text(&p, "diff")?;
@@ -2713,17 +3162,20 @@ impl Broker {
         // was shown (ADR-053); then its files, tier and the agent's list are judged again below, as always.
         let rechecked_on = self.recheck_on_head(&p, tmp)?;
         let files = self.repo.diff_files(&tmp)?;
-        self.check_user_data(&tmp, &files)?;
+        let standing = self.check_user_data(&tmp, &files)?;
         let tier = policy::tier_for_paths(&files);
         let actor = if p.body.actor == "agent" { Actor::Agent } else { Actor::User };
         policy::check_allowed(tier)?;
-        policy::check_secret_rules(files.iter().map(String::as_str), approved_by)?;
+        policy::check_personal(files.iter().map(String::as_str), approved_by)?;
         // What was judged is what is applied. The gate decided on the proposal's tier and files, as they
         // were on the commit it was made on, and a diff means what it does at HEAD: nothing there can be
         // something here (the audit of M3, H1). Refused, never judged again: a proposal is to be made anew.
         let said: std::collections::BTreeSet<&str> = p.body.data["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
         let does: std::collections::BTreeSet<&str> = files.iter().map(String::as_str).collect();
-        if said != does || p.body.tier != tier.to_string() {
+        let stood: Vec<String> = p.body.data["standing"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect();
+        // And what the gate asked a password for: a rule made `without-asking` here that the proposal was not
+        // judged to make is one no password was asked for.
+        if said != does || p.body.tier != tier.to_string() || stood != standing {
             let _ = fs::remove_file(&tmp);
             let why = format!("proposal {proposal_seq} no longer does what it was judged on: it said {} ({}), and would now change {} ({tier}); propose it again", said.into_iter().collect::<Vec<_>>().join(" "), p.body.tier, does.into_iter().collect::<Vec<_>>().join(" "));
             // Once each: a person repeating this adds nothing to the record. (A scheduled run's own refusal
@@ -2744,7 +3196,9 @@ impl Broker {
         // The agent's list as it is now, not as it was when it proposed: the limits may have been
         // narrowed since (the audit of ADR-041).
         if actor == Actor::Agent {
-            match self.agent_check(&tmp, &files)? {
+            // Judged as the agent that proposed it (ADR-051 3): one the map no longer names, refused.
+            let by = p.body.data["agent"].as_str().unwrap_or_default();
+            match self.agent_check(by, &tmp, &files)? {
                 Err(why) => bail!("refused: the agent's limits no longer allow this — {why}"),
                 // What could lose the network or the screen rolls itself back unless a person, still
                 // reaching the machine, confirms it (ADR-042, 6).
@@ -3131,7 +3585,7 @@ impl Broker {
         if self.find_child("reverted", "applied", applied_seq)?.is_some() {
             bail!("change {applied_seq} was already reverted");
         }
-        policy::check_secret_rules(a.body.data["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()), approved_by)?;
+        policy::check_personal(a.body.data["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()), approved_by)?;
         let commit = a.body.data["commit"].as_str().context("applied entry has no commit")?.to_string();
         let next_seq = self.ledger.read_all()?.len() as u64 + 1;
         let msg = format!(
@@ -3161,7 +3615,25 @@ impl Broker {
         // Two cases, each said with what to do: the file is already one TorqOS no longer takes (a desktop an earlier
         // TorqOS saved, with another program's settings, not yet saved again), or the undo would make it one.
         let already = self.check_user_data_at_head(&files).is_err();
-        let checked = |c: String| match self.check_user_data_at_head(&files) {
+        // And never a `without-asking` that is not there now. An undo of a person's own change asks no password,
+        // and that word is set only with one. Judged by what the undo leaves against what is there now, not by the
+        // change undone: a change that only moved the word has it on both its sides.
+        let standing = || -> Result<()> {
+            for f in files.iter().filter(|f| f.rsplit('/').next() == Some(torq_wire::secrets::PERSON_RULES)) {
+                let at = |rev: &str| -> Result<Option<Vec<u8>>> { Ok(self.repo.file_at(rev, f, torq_wire::secrets::MAX_FILE)?.map(|x| x.content)) };
+                if let Some(n) = torq_wire::secrets::standing_added(at(&before)?.as_deref(), at("HEAD")?.as_deref()).first() {
+                    // Whose rules they are: the person the file's folder names (users/<person>/secrets.json).
+                    let whose = f.strip_prefix("users/").and_then(|r| r.split_once('/')).map_or("<you>", |(person, _)| person);
+                    bail!(
+                        "refused: undoing change {applied_seq} would once more let {whose}'s agent use the secret {n} without asking, and an \
+                         undo asks for no password. If that is wanted, {whose} sets it anew, which asks their password: \
+                         request system secret approve {n} without-asking user {whose}"
+                    );
+                }
+            }
+            Ok(())
+        };
+        let checked = |c: String| match self.check_user_data_at_head(&files).and_then(|()| standing()) {
             Ok(()) => Ok(c),
             Err(e) if already => Err(e.context(
                 "refused: this undo leaves a file of yours that TorqOS no longer takes as it is (a desktop saved by an earlier \
@@ -3209,6 +3681,34 @@ impl Broker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which of Nix's lines say a cache is damaged: SQLite's three messages for a database it cannot read, in a file
+    /// under the cache; not other SQLite faults (busy, disk full), not another folder's file, not an ignored fault.
+    #[test]
+    fn the_messages_of_a_damaged_cache() {
+        let line = |msg: &str, file: &str| format!("error: executing SQLite statement 'pragma journal_mode': {msg}, {msg} (in '{file}')").into_bytes();
+        let within = "(in '/root/.cache/nix/";
+        let cache = "/root/.cache/nix/fetcher-cache-v4.sqlite";
+        for msg in ["database disk image is malformed", "file is not a database", "malformed database schema (t)"] {
+            assert!(cache_damage_ended_it(&line(msg, cache), within), "{msg}");
+            assert!(!cache_damage_ended_it(&line(msg, "/nix/var/nix/db/db.sqlite"), within), "the store's: {msg}");
+            assert!(!cache_damage_ended_it(&[b"error (ignored): ".to_vec(), line(msg, cache)].concat(), within), "ignored: {msg}");
+        }
+        for msg in ["database is locked", "database or disk is full", "disk I/O error", "unable to open database file"] {
+            assert!(!cache_damage_ended_it(&line(msg, cache), within), "{msg}");
+        }
+    }
+
+    /// A command that changed the running system or the system profile is not run again; one that changed neither is.
+    #[test]
+    fn a_command_that_switched_is_not_run_again() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let before = (p("/nix/store/a"), p("/nix/var/nix/profiles/system-3-link"));
+        assert!(may_run_again(&before, &before));
+        assert!(!may_run_again(&before, &(p("/nix/store/b"), before.1.clone())), "switched");
+        assert!(!may_run_again(&before, &(before.0.clone(), p("/nix/var/nix/profiles/system-4-link"))), "profile set");
+        assert!(!may_run_again(&(None, None), &(p("/x"), None)), "a link made");
+    }
 
     fn status(pending: Option<PendingConfirm>, overdue: bool, next_boot: &str) -> Status {
         Status {

@@ -1,13 +1,13 @@
 [package]
 name = "torq"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "TorqOS command line (unprivileged): changes the system by proposing diffs to torq-broker"
 license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1"
-rustix = { version = "1.1.6", features = ["event", "fs", "mount", "process", "termios"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "mount", "net", "process", "termios"] }
 # buffer-redux: input read past one line (a paste without bracketed paste, keys typed ahead) is
 # kept for the next line instead of dropped.
 rustyline = { version = "17", default-features = false, features = ["custom-bindings", "buffer-redux"] }
@@ -20,6 +20,11 @@ regex = { version = "1", default-features = false, features = ["std", "unicode-p
 sha-crypt = "0.5"
 # The ISO installer: the image it writes, checked as it is written and read back (ADR-031).
 sha2 = "0.10"
+# torq ask: SIGTERM, SIGHUP and the like read from a signalfd, so the terminal is put back before it ends.
+# Already built for rustyline, with these features.
+nix = { version = "0.30", default-features = false, features = ["signal"] }
 tempfile = "3"
+# COSMIC's own files (RON) of a person's panel (src/cosmic_defaults.rs): read and written as COSMIC does.
+ron = { version = "0.12", default-features = false }
 # A person's SSH tunnels file, ~/.config/torq/tunnels.toml (ADR-050).
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }

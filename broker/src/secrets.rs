@@ -33,7 +33,7 @@ impl Default for Store {
 }
 
 /// Whose a secret is.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Owner {
     System,
@@ -41,6 +41,14 @@ pub enum Owner {
 }
 
 impl Owner {
+    /// The secret `name` of this owner, as the broker's own records name it: `system/<name>`, `user/<person>/<name>`.
+    pub(crate) fn key(&self, name: &str) -> String {
+        match self {
+            Owner::System => format!("system/{name}"),
+            Owner::Person(p) => format!("user/{p}/{name}"),
+        }
+    }
+
     /// `--user <name>`, or none: the system's.
     pub fn of(user: Option<&str>) -> Result<Owner> {
         match user {
@@ -59,7 +67,7 @@ impl Owner {
         }
     }
 
-    fn tier(&self) -> Tier {
+    pub(crate) fn tier(&self) -> Tier {
         match self {
             Owner::System => Tier::System,
             Owner::Person(_) => Tier::User,
@@ -67,14 +75,14 @@ impl Owner {
     }
 
     /// How the ledger and the messages say it.
-    fn whose(&self, name: &str) -> String {
+    pub(crate) fn whose(&self, name: &str) -> String {
         match self {
             Owner::System => format!("the system's secret {name}"),
             Owner::Person(p) => format!("{p}'s secret {name}"),
         }
     }
 
-    fn data(&self, name: &str) -> serde_json::Value {
+    pub(crate) fn data(&self, name: &str) -> serde_json::Value {
         match self {
             Owner::System => json!({ "secret": name, "owner": "system" }),
             Owner::Person(p) => json!({ "secret": name, "owner": "user", "user": p }),
@@ -299,24 +307,6 @@ fn said(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
-/// Who holds the client end of the loopback connection from `client` to `server` (ports), by the kernel's own
-/// table of them (`/proc/net/tcp` or `tcp6`'s text): the uid of the socket whose local end is 127.0.0.1:`client`
-/// and whose remote end is 127.0.0.1:`server`, established. The daemon is not taken at its word for who asks:
-/// the broker reads it here itself, so even a daemon that lied could use a secret only for someone connected to it.
-pub fn uid_of_connection(table: &str, client: u16, server: u16) -> Option<u32> {
-    // 127.0.0.1 as the table writes it: in IPv4's, and as IPv6's maps it.
-    const LOOPBACK: [&str; 2] = ["0100007F", "0000000000000000FFFF00000100007F"];
-    let at = |field: &str| -> Option<u16> {
-        let (addr, port) = field.split_once(':')?;
-        LOOPBACK.contains(&addr).then(|| u16::from_str_radix(port, 16).ok()).flatten()
-    };
-    table.lines().skip(1).find_map(|l| {
-        let f: Vec<&str> = l.split_whitespace().collect();
-        // sl local remote st tx:rx tr:tm retrnsmt uid …; 01 is ESTABLISHED.
-        (f.len() > 7 && at(f[1]) == Some(client) && at(f[2]) == Some(server) && f[3] == "01").then(|| f[7].parse().ok()).flatten()
-    })
-}
-
 /// What a use of a secret is for: one HTTPS request to `host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Use {
@@ -331,12 +321,32 @@ pub struct Use {
     pub ssh: bool,
 }
 
-/// Why `u` may not happen by these rules (Err), or the rule that lets it. `tainted`: whether the agent's session
-/// read untrusted text (None: no session, which is tainted too, as an agent's proposal naming none is).
-/// Until a person can approve a use (step 4), the agent's uses are those its rule lets without asking, from a
-/// session that read nothing untrusted; anything else is refused, never let through.
-pub fn may_use<'a>(rules: &'a torq_wire::secrets::Rules, u: &Use, tainted: Option<bool>) -> Result<&'a torq_wire::secrets::Rule> {
-    use torq_wire::secrets::{Approve, Kind, AGENT};
+/// Whose agent an account is, by the broker's map (ADR-051 3): the person it serves, and the agent account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentOf {
+    pub person: String,
+    pub account: String,
+}
+
+/// Whether `actor` (the person's agent when `agent` says so) may use `owner`'s secret under rule `r`
+/// (ADR-052, amended 2026-11-12): a person's own secret by them, or by their own agent where the rule says
+/// `torq-agent`, never another's agent; a system secret by each person and each agent account the rule names.
+fn may(owner: &Owner, r: &torq_wire::secrets::Rule, actor: &str, agent: Option<&AgentOf>) -> bool {
+    use torq_wire::secrets::AGENT;
+    match (owner, agent) {
+        (Owner::Person(p), None) => p == actor,
+        (Owner::Person(p), Some(a)) => a.person == *p && r.actors.iter().any(|x| x == AGENT),
+        (Owner::System, None) => r.actors.iter().any(|x| x == actor),
+        (Owner::System, Some(a)) => r.actors.iter().any(|x| *x == a.account),
+    }
+}
+
+/// Why `u` may not happen by these rules (Err), or the rule that lets it. `agent`: whose agent `u.actor` is, if
+/// one. What is refused here no person is asked about and no grant lets through: a secret with no rule, a host or
+/// an operation its rule does not name, an account its rule does not let. Whether a person is asked first is
+/// `asks`.
+pub fn may_use<'a>(rules: &'a torq_wire::secrets::Rules, u: &Use, agent: Option<&AgentOf>) -> Result<&'a torq_wire::secrets::Rule> {
+    use torq_wire::secrets::Kind;
     let whose = u.owner.whose(&u.name);
     let r = rules.get(&u.name).with_context(|| format!("{whose} has no rule: it is used for nothing"))?;
     match (u.ssh, r.kind) {
@@ -346,28 +356,42 @@ pub fn may_use<'a>(rules: &'a torq_wire::secrets::Rules, u: &Use, tainted: Optio
         (true, _) if !r.ssh.as_ref().is_some_and(|s| s.hosts.contains(&u.host)) => bail!("{whose} does not sign for {}", u.host),
         _ => {}
     }
-    let named = r.actors.iter().any(|a| *a == u.actor);
-    let allowed = match &u.owner {
-        Owner::Person(p) => *p == u.actor || (u.actor == AGENT && named),
-        Owner::System => named,
-    };
-    if !allowed {
+    if !may(&u.owner, r, &u.actor, agent) {
         bail!("{} may not use {whose}", u.actor);
-    }
-    if u.actor == AGENT {
-        match tainted {
-            None => bail!("the agent's request names no session (X-Torq-Session): a person approves such a use, and approving is not built yet"),
-            Some(true) => bail!("the agent's session read untrusted text: a person approves each of its uses, and approving is not built yet"),
-            Some(false) if r.approve != Approve::Never => bail!("{whose} is used by the agent with a person's approval ({}), and approving is not built yet", r.approve.word()),
-            Some(false) => {}
-        }
     }
     Ok(r)
 }
 
+/// Whether a person is asked before their agent's use under rule `r`, unless a grant of theirs covers it
+/// (ADR-052 4, amended 2026-11-16). The broker cannot see what an agent has read, so every use of an agent's
+/// is asked, each time; only the person's own standing word for the secret, `without-asking`, lets it through.
+pub fn asks(r: &torq_wire::secrets::Rule) -> bool {
+    r.approve != torq_wire::secrets::Approve::WithoutAsking
+}
+
+/// Why a use is asked, as the agent is told when no one answered.
+const ASKED_BECAUSE: &str = "TorqOS cannot see what an agent has read, so its person approves each use of a secret, unless they said otherwise for that secret";
+
 impl Broker {
+    /// Whose agent `account` is, by the broker's map (`agent.agents`). None: a person, or an account that is
+    /// no one's agent.
+    pub fn agent_of(&self, account: &str) -> Option<AgentOf> {
+        let p = self.agent_limits.serves(account)?;
+        Some(AgentOf { person: p.to_string(), account: account.to_string() })
+    }
+
+    /// Session `id`, if it is agent `a`'s own: a session is its agent account's (ADR-051 3), and another
+    /// agent's is none of this one's to cite. As `session::judge` does for proposals.
+    fn agents_session(&self, a: &AgentOf, id: &str) -> Result<crate::session::Record> {
+        let r = crate::session::read(self, id)?.context("refused: the request names no session the broker holds")?;
+        if r.agent != a.account {
+            bail!("refused: session {id} is not {}'s", a.account);
+        }
+        Ok(r)
+    }
+
     /// The rules `owner`'s secrets have now (the repository's HEAD): none is none; a file that is not one, refused.
-    fn rules_of(&self, owner: &Owner) -> Result<torq_wire::secrets::Rules> {
+    pub(crate) fn rules_of(&self, owner: &Owner) -> Result<torq_wire::secrets::Rules> {
         let (path, parse): (String, fn(&[u8]) -> std::result::Result<torq_wire::secrets::Rules, String>) = match owner {
             Owner::System => (torq_wire::secrets::SYSTEM_RULES.into(), torq_wire::secrets::parse),
             Owner::Person(p) => (format!("users/{p}/{}", torq_wire::secrets::PERSON_RULES), torq_wire::secrets::parse_person),
@@ -378,56 +402,190 @@ impl Broker {
         }
     }
 
+    /// The session an agent's use names, as the broker holds it now; none for a use that names none.
+    fn session_of(&self, u: &Use, of: Option<&AgentOf>) -> Result<Option<crate::session::Record>> {
+        match (&u.session, of) {
+            (Some(id), Some(a)) => Ok(Some(self.agents_session(a, id)?)),
+            (Some(_), None) => bail!("refused: a session is the agent's; a person's use names none"),
+            (None, _) => Ok(None),
+        }
+    }
+
     /// One use of a secret, for the daemon (ADR-052, step 2): judged by its rule, the agent's first use in each
     /// session on the record (and every refusal of the agent's, once per session, secret and reason), and its
     /// value. Every use the daemon logs itself. No broker lock: a rebuild does not hold a use up.
-    pub fn use_secret(&self, u: &Use) -> Result<Granted> {
-        let _l = Lock::acquire_named(&self.state_dir, "secrets.lock", 10)?;
-        let agent = u.actor == torq_wire::secrets::AGENT;
-        let tainted = match &u.session {
-            Some(id) if agent => Some(crate::session::read(self, id)?.context("refused: the request names no session the broker holds")?.tainted),
-            Some(_) => bail!("refused: a session is the agent's; a person's use names none"),
-            None => None,
-        };
+    ///
+    /// An agent's use that a person is asked about (`asks`, and no grant of theirs covering it) is not waited for
+    /// here: it is given a number (ask.rs) and the caller told `Waiting`, at once. The caller asks again about
+    /// that number (`resume_use`) until the person has answered or its time is over. `agent_says`: the agent's own
+    /// words for what the use is for, shown to the person as the agent's.
+    pub fn begin_use(&self, u: &Use, agent_says: &str) -> Result<Used> {
+        let lock = self.asks_lock()?;
+        let of = self.agent_of(&u.actor);
+        let agent = of.is_some();
+        let session = self.session_of(u, of.as_ref())?;
         let rules = self.rules_of(&u.owner)?;
-        let judged = may_use(&rules, u, tainted).cloned();
-        let note = |kind: &str, reason: String, extra: serde_json::Value| -> Result<Entry> {
-            let mut data = u.owner.data(&u.name);
-            data["session"] = json!(u.session);
-            data["host"] = json!(u.host);
-            if let serde_json::Value::Object(x) = extra {
-                for (k, v) in x {
-                    data[k] = v;
-                }
-            }
-            self.ledger.append(NewEntry { actor: if agent { "agent".into() } else { "user".into() }, approved_by: None, kind: kind.into(), tier: u.owner.tier().to_string(), tainted: tainted.unwrap_or(agent), reason, data })
-        };
-        let whose = match &u.owner {
-            Owner::System => "system".to_string(),
-            Owner::Person(p) => format!("user/{p}"),
-        };
-        let key = format!("{whose}/{}|{}", u.name, u.session.as_deref().unwrap_or("-"));
+        let whose = u.owner.whose(&u.name);
+        let key = Self::use_key(u);
         let mut seen = Seen::read(&self.state_dir);
-        let rule = match judged {
-            Ok(h) => h,
-            Err(e) => {
-                // On the record: the agent's first refusal in a session for a secret that has a rule, and no more
-                // than REFUSALS_AN_HOUR of them: names it made up, or a refusal it repeats, are the daemon's log's.
-                let why: String = said(&format!("{e:#}"));
+        // On the record: the agent's first refusal in a session for a secret that has a rule, and no more
+        // than REFUSALS_AN_HOUR of them: names it made up, or a refusal it repeats, are the daemon's log's.
+        let refused = |seen: &mut Seen, e: anyhow::Error| -> anyhow::Error {
+            let why: String = said(&format!("{e:#}"));
+            let recorded = (|| -> Result<()> {
                 if agent && rules.contains_key(&u.name) && seen.first(&format!("refused|{key}")) && seen.refusal_allowed() {
-                    note("secret_use_refused", format!("The agent's use of {} refused", u.owner.whose(&u.name)), json!({ "error": why }))?;
+                    self.note_use(u, "secret_use_refused", format!("The agent's use of {whose} refused"), json!({ "error": why }))?;
+                }
+                seen.write(&self.state_dir)
+            })();
+            recorded.err().unwrap_or(e)
+        };
+        let rule = match may_use(&rules, u, of.as_ref()) {
+            Ok(r) => r.clone(),
+            Err(e) => return Err(refused(&mut seen, e)),
+        };
+        // The grant the use goes under, if a person's lets it go unasked.
+        let mut under = None;
+        if let Some(a) = of.as_ref().filter(|_| asks(&rule)) {
+            // Said for this session, it holds whatever is granted after: the person's no outlasts a later yes
+            // to the secret at large, until the session is over.
+            if session.as_ref().is_some_and(|s| s.denied.contains(&u.owner.key(&u.name))) {
+                return Err(refused(&mut seen, anyhow::anyhow!("refused: {} said not to be asked again in this session about {whose}", a.person)));
+            }
+            under = crate::session::covering(self, &a.person, u.owner == Owner::System, &u.name)?;
+            if under.is_none() {
+                let facts = crate::ask::Facts { person: a.person.clone(), agent: a.account.clone(), caller: u.actor.clone(), owner: u.owner.clone(), secret: u.name.clone(), host: u.host.clone(), ssh: u.ssh, session: u.session.clone() };
+                return match self.open_ask(&lock, facts, agent_says) {
+                    Ok(n) => Ok(Used::Waiting(n)),
+                    Err(e) => Err(refused(&mut seen, e.context("refused"))),
+                };
+            }
+        }
+        let used = self.granted(u, rule, seen, under, false).map(Used::Granted);
+        drop(lock);
+        used
+    }
+
+    /// `u` asks again about the number it waits under: still `Waiting`, or how it ended. Approved, it is judged
+    /// again by its rule as that stands now (what a person approved is the use they were shown: a rule changed
+    /// meanwhile is not it), and granted, once: the answer is spent.
+    /// `u` must be the very use that waits as `n`, by the broker's own facts of it.
+    pub fn resume_use(&self, u: &Use, n: u64) -> Result<Used> {
+        let lock = self.asks_lock()?;
+        let of = self.agent_of(&u.actor).context("refused: only an agent's use waits for a person")?;
+        let same = |f: &crate::ask::Facts| f.agent == of.account && f.caller == u.actor && f.owner == u.owner && f.secret == u.name && f.host == u.host && f.ssh == u.ssh && f.session == u.session;
+        let whose = u.owner.whose(&u.name);
+        match self.look_at_ask(&lock, n, same)? {
+            None => return Ok(Used::Waiting(n)),
+            Some(crate::ask::Outcome::Denied(by)) => bail!("refused: {by} denied this use of {whose}"),
+            Some(crate::ask::Outcome::TimedOut) => bail!("refused: no one answered in time ({ASKED_BECAUSE})"),
+            Some(crate::ask::Outcome::Approved) => {}
+        }
+        let rule = may_use(&self.rules_of(&u.owner)?, u, Some(&of))?.clone();
+        let used = self.granted(u, rule, Seen::read(&self.state_dir), None, true).map(Used::Granted);
+        drop(lock);
+        used
+    }
+
+    /// How the broker's own records name a use's secret and session.
+    fn use_key(u: &Use) -> String {
+        format!("{}|{}", u.owner.key(&u.name), u.session.as_deref().unwrap_or("-"))
+    }
+
+    /// An entry of a use: the agent's first in a session, or its refusal. An agent's is marked in the ledger
+    /// (`tainted`, the ledger's word), as everything an agent does is; a person's own is not.
+    fn note_use(&self, u: &Use, kind: &str, reason: String, extra: serde_json::Value) -> Result<Entry> {
+        let agent = self.agent_of(&u.actor).is_some();
+        let mut data = u.owner.data(&u.name);
+        data["session"] = json!(u.session);
+        data["host"] = json!(u.host);
+        if let serde_json::Value::Object(x) = extra {
+            for (k, v) in x {
+                data[k] = v;
+            }
+        }
+        self.ledger.append(NewEntry { actor: if agent { "agent".into() } else { "user".into() }, approved_by: None, kind: kind.into(), tier: u.owner.tier().to_string(), tainted: agent, reason, data })
+    }
+
+    /// A use that goes through, its caller holding the secrets' lock: on the record where it is the agent's first in its
+    /// session, and its value. `under`: the grant it goes under. `asked`: a person approved it, which is on the
+    /// record as that already.
+    fn granted(&self, u: &Use, rule: torq_wire::secrets::Rule, mut seen: Seen, under: Option<u64>, asked: bool) -> Result<Granted> {
+        if self.agent_of(&u.actor).is_some() {
+            // The first use in a session is on the record once; under a grant, once for that grant, naming it.
+            let key = Self::use_key(u);
+            let first = match under {
+                Some(g) => format!("first|{key}|grant {g}"),
+                None => format!("first|{key}"),
+            };
+            if seen.first(&first) {
+                if !asked {
+                    let (how, extra) = match under {
+                        Some(g) => (format!(" under grant #{g}"), json!({ "grant": g })),
+                        None => (String::new(), json!({})),
+                    };
+                    self.note_use(u, "secret_first_use", format!("The agent used {} for the first time in its session{how}", u.owner.whose(&u.name)), extra)?;
                 }
                 seen.write(&self.state_dir)?;
-                return Err(e);
             }
-        };
-        if agent && seen.first(&format!("first|{key}")) {
-            note("secret_first_use", format!("The agent used {} for the first time in its session", u.owner.whose(&u.name)), json!({}))?;
-            seen.write(&self.state_dir)?;
         }
         let (header, prefix) = rule.https.map(|h| (h.header, h.prefix)).unwrap_or_default();
         let known = rule.ssh.map(|s| s.known.into_iter().filter(|l| l.split(' ').next() == Some(u.host.as_str())).collect()).unwrap_or_default();
         Ok(Granted { value: self.decrypt(&u.owner, &u.name)?, header, prefix, known })
+    }
+}
+
+
+/// The secret of `owner`'s `rules` that is the key of `provider`'s models for agent `a` (ADR-059), of those with a
+/// value (`valued`): its name. None: no such rule lets that agent, or it has no value.
+fn model_secret<'a>(rules: &'a torq_wire::secrets::Rules, owner: &Owner, provider: torq_wire::secrets::Provider, a: &AgentOf, valued: impl Fn(&str) -> bool) -> Option<&'a str> {
+    rules.iter().find(|(name, r)| r.model.is_some_and(|m| m.provider == provider) && may(owner, r, &a.account, Some(a)) && valued(name)).map(|(n, _)| n.as_str())
+}
+
+impl Broker {
+    /// The key of `provider`'s models for agent account `account`, for the model proxy to add to that agent's
+    /// requests to the provider's one host (ADR-059), asked by the model proxy itself (the socket's gate lets no one else),
+    /// for the agent the kernel named to it.
+    /// The person's own key (their rules saying their agent may use it) comes first, the machine's
+    /// (its rule naming the agent's account) after. No one is asked: the value never reaches the agent, and each
+    /// request it goes in is on the person's record. The first hand-out of each secret for each agent is on the
+    /// ledger; every request it goes in names it in the person's record (the proxy's).
+    pub fn model_key(&self, account: &str, provider: torq_wire::secrets::Provider) -> Result<torq_wire::secrets::ModelKey> {
+        use torq_wire::secrets::ModelKey;
+        let a = self.agent_of(account).with_context(|| format!("refused: {account} is no one's agent: a model's key is added to an agent's requests alone"))?;
+        let kept = self.kept_secrets();
+        for owner in [Owner::Person(a.person.clone()), Owner::System] {
+            let rules = self.rules_of(&owner)?;
+            let Some(name) = model_secret(&rules, &owner, provider, &a, |n| kept.iter().any(|k| k.owner == owner && k.name == n)) else { continue };
+            let _lock = self.asks_lock()?;
+            let mut seen = Seen::read(&self.state_dir);
+            // On the ledger once for each value of each secret for each agent: a value replaced is a new one. Which value,
+            // by its file (its inode and when it was written, as `set_secret` writes each value to a file of its own),
+            // never by the value or anything made from it.
+            let value_id = {
+                use std::os::unix::fs::MetadataExt;
+                let m = fs::metadata(self.secret_file(&owner, name)?)?;
+                format!("{}:{}.{}", m.ino(), m.mtime(), m.mtime_nsec())
+            };
+            if seen.first(&format!("model|{}|{account}|{value_id}", owner.key(name))) {
+                let mut data = owner.data(name);
+                data["model"] = json!(provider.word());
+                data["agent"] = json!(account);
+                data["asked_by"] = json!(torq_wire::secrets::MODEL_PROXY);
+                self.ledger.append(NewEntry {
+                    actor: "agent".into(),
+                    approved_by: None,
+                    kind: "secret_model_key".into(),
+                    tier: owner.tier().to_string(),
+                    tainted: true,
+                    reason: format!("{} given to the model proxy for the first time, asked by the model proxy: to add to {account}'s requests to {}'s models", owner.whose(name), provider.name()),
+                    data,
+                })?;
+                seen.write(&self.state_dir)?;
+            }
+            return Ok(ModelKey::Key { secret: owner.key(name), value: self.decrypt(&owner, name)? });
+        }
+        Ok(ModelKey::None { why: torq_wire::secrets::no_model_key(&a.person, provider) })
     }
 }
 
@@ -488,6 +646,13 @@ impl Seen {
     }
 }
 
+/// How a use stands, once the broker was asked: granted, or waiting for a person under a number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Used {
+    Granted(Granted),
+    Waiting(u64),
+}
+
 /// A use granted: the value, and where in the request it goes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Granted {
@@ -503,28 +668,9 @@ mod tests {
     use super::*;
     use torq_wire::secrets::parse;
 
-    /// `/proc/net/tcp` as the kernel writes it, the two ends of one loopback connection and one other.
-    const TABLE: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0100007F:1E78 00000000:0000 0A 00000000:00000000 00:00000000 00000000   990        0 1 1 0000000000000000 100 0 0 10 0
-   1: 0100007F:C350 0100007F:1E78 01 00000000:00000000 00:00000000 00000000  4343        0 2 1 0000000000000000 20 4 30 10 -1
-   2: 0100007F:1E78 0100007F:C350 01 00000000:00000000 00:00000000 00000000   990        0 3 1 0000000000000000 20 4 30 10 -1
-   3: 0A00000F:C351 0100007F:1E78 01 00000000:00000000 00:00000000 00000000  1000        0 4 1 0000000000000000 20 4 30 10 -1
-";
-
-    #[test]
-    fn the_caller_is_the_kernels_answer() {
-        assert_eq!(uid_of_connection(TABLE, 0xC350, 0x1E78), Some(4343), "the client's end, not the daemon's");
-        assert_eq!(uid_of_connection(TABLE, 0x1E78, 0xC350), Some(990), "read the other way, the daemon's own");
-        assert_eq!(uid_of_connection(TABLE, 0xC351, 0x1E78), None, "not from loopback");
-        assert_eq!(uid_of_connection(TABLE, 0xC352, 0x1E78), None, "no such connection");
-        let six = "  sl  local_address                         remote_address                        st\n   0: 0000000000000000FFFF00000100007F:C350 0000000000000000FFFF00000100007F:1E78 01 00000000:00000000 00:00000000 00000000  4343 0 9\n";
-        assert_eq!(uid_of_connection(six, 0xC350, 0x1E78), Some(4343));
-        let listening = TABLE.replace(" 01 00000000:00000000 00:00000000 00000000  4343", " 06 00000000:00000000 00:00000000 00000000  4343");
-        assert_eq!(uid_of_connection(&listening, 0xC350, 0x1E78), None, "established only");
-    }
-
+    /// Sam's own rules: `torq-agent` there is sam's own agent.
     fn rules() -> torq_wire::secrets::Rules {
-        parse(br#"{"gh":{"kind":"token","https":{"hosts":["api.github.com"]},"actors":["torq-agent"],"approve":"never"},
+        torq_wire::secrets::parse_person(br#"{"gh":{"kind":"token","https":{"hosts":["api.github.com"]},"actors":["torq-agent"],"approve":"never"},
                    "asks":{"kind":"token","https":{"hosts":["api.github.com"]},"actors":["torq-agent"]},
                    "mine":{"kind":"token","https":{"hosts":["api.github.com"]}},
                    "key":{"kind":"ssh-key","ssh":{"hosts":["github.com"],"known":["github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"]},"actors":["torq-agent"],"approve":"never"}}"#).unwrap()
@@ -534,31 +680,40 @@ mod tests {
         Use { owner, name: name.into(), host: host.into(), actor: actor.into(), session: session.map(String::from), ssh: false }
     }
 
+    fn agent(person: &str) -> AgentOf {
+        AgentOf { person: person.into(), account: format!("torq-agent-{person}") }
+    }
+
     #[test]
     fn a_use_is_what_its_rule_says_and_nothing_else() {
         let r = rules();
         let sam = || Owner::Person("sam".into());
+        let sams = agent("sam");
         assert!(may_use(&r, &u(sam(), "mine", "api.github.com", "sam", None), None).is_ok(), "its owner's own");
-        assert!(may_use(&r, &u(sam(), "gh", "api.github.com", "torq-agent", Some("s")), Some(false)).is_ok(), "the agent, as the rule lets it");
-        for (use_, tainted, why) in [
-            (u(sam(), "mine", "api.github.com", "torq-agent", Some("s")), Some(false), "not the agent's"),
+        assert!(may_use(&r, &u(sam(), "gh", "api.github.com", "torq-agent-sam", Some("s")), Some(&sams)).is_ok(), "sam's agent, as the rule lets it");
+        for (use_, of, why) in [
+            (u(sam(), "gh", "api.github.com", "torq-agent-viper", Some("s")), Some(agent("viper")), "not another person's agent"),
+            (u(sam(), "gh", "api.github.com", "torq-agent", Some("s")), None, "an account that is no one's agent"),
+            (u(sam(), "mine", "api.github.com", "torq-agent-sam", Some("s")), Some(sams.clone()), "not the agent's"),
             (u(sam(), "mine", "api.github.com", "viper", None), None, "not another person's"),
             (u(sam(), "gh", "evil.example.com", "sam", None), None, "not to another host"),
-            (u(sam(), "key", "github.com", "torq-agent", Some("s")), Some(false), "an SSH key is never sent"),
+            (u(sam(), "key", "github.com", "torq-agent-sam", Some("s")), Some(sams.clone()), "an SSH key is never sent"),
             (u(sam(), "none", "api.github.com", "sam", None), None, "no rule"),
-            (u(sam(), "gh", "api.github.com", "torq-agent", None), None, "no session"),
-            (u(sam(), "gh", "api.github.com", "torq-agent", Some("s")), Some(true), "a tainted session"),
-            (u(sam(), "asks", "api.github.com", "torq-agent", Some("s")), Some(false), "approval needed"),
-            (u(Owner::System, "mine", "api.github.com", "sam", None), None, "a system secret is used by the actors it names"),
         ] {
-            assert!(may_use(&r, &use_, tainted).is_err(), "{why}");
+            assert!(may_use(&r, &use_, of.as_ref()).is_err(), "{why}");
         }
-        assert!(may_use(&r, &u(Owner::System, "gh", "api.github.com", "torq-agent", Some("s")), Some(false)).is_ok());
+        // The system's: each agent by its account, each person by name, and no one else.
+        let system = parse(br#"{"gh":{"kind":"token","https":{"hosts":["api.github.com"]},"actors":["torq-agent-sam","viper"],"approve":"never"}}"#).unwrap();
+        let sys = |actor: &str, of: Option<&AgentOf>| may_use(&system, &u(Owner::System, "gh", "api.github.com", actor, of.map(|_| "s")), of).is_ok();
+        assert!(sys("torq-agent-sam", Some(&sams)), "sam's agent, named");
+        assert!(sys("viper", None), "viper, named");
+        assert!(!sys("torq-agent-viper", Some(&agent("viper"))), "viper's agent is not named");
+        assert!(!sys("sam", None), "nor is sam");
         // SSH: a key, for the hosts its rule names; a token signs for nothing.
-        let ssh = |name: &str, host: &str| Use { ssh: true, ..u(sam(), name, host, "torq-agent", Some("s")) };
-        assert!(may_use(&r, &ssh("key", "github.com"), Some(false)).is_ok());
-        assert!(may_use(&r, &ssh("key", "gitlab.com"), Some(false)).is_err());
-        assert!(may_use(&r, &ssh("gh", "api.github.com"), Some(false)).is_err());
+        let ssh = |name: &str, host: &str| Use { ssh: true, ..u(sam(), name, host, "torq-agent-sam", Some("s")) };
+        assert!(may_use(&r, &ssh("key", "github.com"), Some(&sams)).is_ok());
+        assert!(may_use(&r, &ssh("key", "gitlab.com"), Some(&sams)).is_err());
+        assert!(may_use(&r, &ssh("gh", "api.github.com"), Some(&sams)).is_err());
     }
 }
 
@@ -569,7 +724,7 @@ pub const GRANTS_EACH: usize = 8;
 
 /// A program's SSH agent socket, granted: who it is for, read from the kernel when it asked (over a loopback
 /// connection, as an HTTPS use is), and the session it named. The daemon names it in each use of a key through that
-/// socket: a Unix socket's caller is not in the kernel's table of TCP connections, so this is how the broker still
+/// socket: a Unix socket's caller is not a TCP connection the kernel can be asked about, so this is how the broker still
 /// knows who, and not by the daemon's word.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Grant {
@@ -607,10 +762,8 @@ impl Broker {
     pub fn grant_agent(&self, actor: &str, uid: u32, session: Option<&str>) -> Result<String> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         if let Some(id) = session {
-            if actor != torq_wire::secrets::AGENT {
-                bail!("refused: a session is the agent's; a person's names none");
-            }
-            crate::session::read(self, id)?.context("refused: the request names no session the broker holds")?;
+            let a = self.agent_of(actor).context("refused: a session is the agent's; a person's names none")?;
+            self.agents_session(&a, id)?;
         }
         let mut bytes = [0u8; 16];
         fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).context("reading /dev/urandom")?;
@@ -650,7 +803,8 @@ impl Broker {
     /// The SSH keys `actor` may use, by their rules: their public halves (no value, nothing on the record). Which of
     /// them a use may sign with, and for which host, is judged at each use.
     pub fn ssh_keys_for(&self, actor: &str) -> Vec<SshKey> {
-        use torq_wire::secrets::{Kind, AGENT};
+        use torq_wire::secrets::Kind;
+        let agent = self.agent_of(actor);
         let mut out = Vec::new();
         let mut owners: Vec<Owner> = self.kept_secrets().into_iter().map(|k| k.owner).collect();
         owners.sort();
@@ -659,11 +813,7 @@ impl Broker {
             let Ok(rules) = self.rules_of(&owner) else { continue };
             for (name, r) in rules {
                 let Some(ssh) = r.ssh.clone() else { continue };
-                let named = r.actors.iter().any(|a| a == actor);
-                let theirs = match &owner {
-                    Owner::Person(p) => p == actor || (actor == AGENT && named),
-                    Owner::System => named,
-                };
+                let theirs = may(&owner, &r, actor, agent.as_ref());
                 let Ok(public) = fs::read_to_string(self.secret_dir(&owner).join(format!("{name}.pub"))) else { continue };
                 if r.kind == Kind::SshKey && theirs {
                     out.push(SshKey { owner: owner.clone(), name, public: public.trim().to_string(), hosts: ssh.hosts, known: ssh.known });

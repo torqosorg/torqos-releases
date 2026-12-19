@@ -54,6 +54,50 @@ only TorqOS's own small pieces.
     `request system update` moves it onto the signed release channel; every update after that takes
     the newest signed release.
 
+## Pre-releases
+
+A pre-release (a release candidate, `v0.4.0-rc1`) is published beside the releases but `stable` does
+not move to it, so a plain update never takes one. To try one, point your machine at its tag; it is
+checked against the release key like any release:
+
+```text
+alice@torq> configure
+alice@torq# set system software torq source "git+https://github.com/torqosorg/torqos-releases?ref=refs/tags/v0.4.0-rc1"
+TorqOS release 8146497d8591 (TorqOS 0.4.0-rc1): signed by the TorqOS release key.
+alice@torq# show | compare
+alice@torq# commit
+```
+
+Back to the releases later: the same with `?ref=stable` (the compare marks it a downgrade until a
+newer release is out). A machine installed from a pre-release image is offered `stable` by its
+first update, marked as a downgrade: answer no and set the tag as above.
+
+## When the releases' address changes
+
+The releases moved from `netstacks/torqos-releases` to `torqosorg/torqos-releases` in November 2026.
+A machine installed before then still names the old address. From 0.4.0 on, a `git+https://`
+source at the old address is still the releases, checked against the same key, and the next update
+moves it to the new address, saying so and showing it in the compare (`[edit system software torq]`).
+That update is not offered as "Install it now?"; read it and commit it:
+
+```text
+alice@torq> request system update
+TorqOS's releases have a new address: the update moves this machine's source from git+https://github.com/netstacks/torqos-releases?ref=stable to git+https://github.com/torqosorg/torqos-releases?ref=stable (the same releases, signed by the same key).
+alice@torq> configure
+alice@torq# show | compare
+alice@torq# commit
+```
+
+The releases are taken as git only: a `github:` source for them is refused, at either address.
+
+!!! warning "Which address to set by hand depends on the version you run"
+    - **On TorqOS 0.3.2: do not set the new address by hand.** Update as usual: 0.3.2 checks only
+      its own (old) address, which GitHub redirects, and 0.4.0 moves it for you afterwards.
+    - **On 0.4.0-rc1, with the old address as your source: set the new address by hand first**
+      (`set system software torq source "git+https://github.com/torqosorg/torqos-releases?ref=refs/tags/v0.4.0-rc1"`,
+      commit), then update. rc1 checks only the new address. Use the rc's tag, not `?ref=stable`, until
+      0.4.0 is on `stable`: `stable` is still 0.3.2, and would take you back to it (6zzg).
+
 ## Going back to earlier software
 
 `rollback` restores configuration but keeps your current software. To go back to the software of an
@@ -75,4 +119,5 @@ update is (answer no, and `configure`, `show | compare`, `commit` does it as abo
 alice@torq> show version
 ```
 
-shows TorqOS (and where it comes from), NixOS, the kernel and `torqcli`.
+shows TorqOS (its version number, and the dates of the software it comes from), NixOS, the kernel
+and `torqcli`.

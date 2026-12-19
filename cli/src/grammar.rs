@@ -48,8 +48,14 @@ pub enum Value {
     Backup,
     /// A backup's snapshot (`latest`, or its id) — or, where it may be left out, the path after it.
     Snapshot,
+    /// The number of an agent's use of a secret that waits for its person (`show system secrets waiting`).
+    Use,
     /// A secret's name (ADR-052).
     Secret,
+    /// A day of the agent's record (`show system agent activity day`): YYYY-MM-DD, in UTC.
+    Day,
+    /// A conversation of the agent's, by its engine's name for it or the start of that.
+    Conversation,
     /// A host a secret may be used for: a DNS name.
     Host,
     /// Free text (a comment).
@@ -71,8 +77,11 @@ impl Value {
             Value::Interface => "<interface>",
             Value::Backup => "<backup>",
             Value::Snapshot => "<snapshot>",
+            Value::Use => "<use>",
             Value::Secret => "<secret>",
             Value::Host => "<host>",
+            Value::Day => "<day>",
+            Value::Conversation => "<conversation>",
             Value::Text => "<\"text\">",
         }
     }
@@ -82,6 +91,7 @@ impl Value {
         let whole = |w: &str, what: &str, low: u64, high: u64| -> Result<u64> {
             match w.parse::<u64>() {
                 Ok(n) if (low..=high).contains(&n) => Ok(n),
+                Ok(_) if high == u64::MAX => bail!("'{w}' is out of range: {what} start at {low}"),
                 Ok(_) => bail!("'{w}' is out of range: {what} go from {low} to {high}"),
                 Err(_) => bail!("'{w}' is not a number ({what}: {low}, {}, …)", low + 1),
             }
@@ -93,6 +103,7 @@ impl Value {
             // As the ledger writes it (#85) or not.
             Value::Change => whole(w.strip_prefix('#').unwrap_or(w), "change numbers", 1, u64::MAX).map(drop),
             Value::Minutes => whole(w, "minutes", 1, 1440).map(drop),
+            Value::Use => whole(w.strip_prefix('#').unwrap_or(w), "the numbers of uses that wait", 1, u64::MAX).map(drop),
             Value::Time => crate::at::form(w),
             Value::User if !w.is_empty() => Ok(()),
             Value::File | Value::NixFile | Value::Interface if !w.is_empty() => Ok(()),
@@ -105,6 +116,10 @@ impl Value {
             Value::Secret => bail!("'{w}' is not a secret's name (letters, digits, - and _: show system secrets lists them)"),
             Value::Host if torq_wire::secrets::host_ok(w) => Ok(()),
             Value::Host => bail!("'{w}' is not a host name (lowercase, with a dot: api.github.com; no address, no wildcard)"),
+            Value::Day if torq_wire::activity::day_ok(w) => Ok(()),
+            Value::Day => bail!("'{w}' is not a day (YYYY-MM-DD, as 2026-11-17: show system agent activity lists the days kept)"),
+            Value::Conversation if (1..=torq_wire::activity::MAX_NAME).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => Ok(()),
+            Value::Conversation => bail!("'{w}' is not a conversation's id (letters, digits and dashes: show system agent activity lists them)"),
             Value::Text => Ok(()),
             _ => bail!("an empty word is not a {}", self.placeholder()),
         }
@@ -234,7 +249,7 @@ impl Read {
 
 // ── The commands ─────────────────────────────────────────────────────────────────────────────────
 
-const CONFIGURATION_VIEWS: &[Display] = &[Display::Detail, Display::Set];
+const CONFIGURATION_VIEWS: &[Display] = &[Display::Detail, Display::Set, Display::Defaults];
 const DETAIL: &[Display] = &[Display::Detail];
 const COMPARISON: &[Display] = &[Display::Diff];
 
@@ -272,6 +287,11 @@ static SHOW: &[Node] = &[
 ];
 
 static SHOW_SYSTEM: &[Node] = &[
+    fixed("agent", "Your agent (torq-agent-<you>): what answers, its home and how full it is, how long it keeps a conversation", In::Op).whole(|_| Ok(Op::ShowAgent)).pipes(Pipes::Filters).then(&[fixed("activity", "What your agent asked its model, what it read and the sites it asked for, by day: from the model proxy's record, which only you (and root) can read", In::Op).whole(activity).pipes(Pipes::Filters).then(&[
+        fixed("conversation", "One conversation in order: each question, each tool's name and what it returned, each answer", In::Op).then(&[value(Value::Conversation, "Its id, from show system agent activity (its first characters are enough)").whole(activity).pipes(Pipes::Filters)]),
+        fixed("day", "One day's conversations and sites", In::Op).then(&[value(Value::Day, "The day: YYYY-MM-DD, in UTC as the record keeps them").whole(activity).pipes(Pipes::Filters)]),
+    ]),
+    fixed("sessions", "The conversations your agent keeps, newest first: what each is called, how many questions, when last spoken in, and which is current", In::Op).whole(|_| Ok(Op::ShowAgentSessions)).pipes(Pipes::Filters)]),
     fixed("alarms", "Whether this machine is as its history says", In::Op).whole(|r| Ok(Op::ShowAlarms { display: r.display })).pipes(Pipes::Views(DETAIL)),
     fixed("backups", "The backups the configuration declares: whether each has its key, its snapshots, its last run", In::Op).whole(|_| Ok(Op::ShowBackups)).pipes(Pipes::Filters),
     fixed("commit", "The configurations so far, newest first", In::Op).whole(|r| Ok(Op::ShowCommits { display: r.display })).pipes(Pipes::Views(DETAIL)),
@@ -280,7 +300,10 @@ static SHOW_SYSTEM: &[Node] = &[
     fixed("proposals", "Changes proposed and waiting for a person (the agent's): request system apply <n> applies one", In::Op).whole(|_| Ok(Op::ShowProposals)).pipes(Pipes::Filters),
     fixed("remote", "The configuration's remote: where it and its ledger are pushed, and how the last push went", In::Op).whole(|_| Ok(Op::ShowRemote)).pipes(Pipes::Filters),
     fixed("rollback", "An earlier configuration, or how two differ", In::Op).then(&[value(Value::Rollback, "0 is the configuration in effect, 1 the one before, …").whole(show_rollback).pipes(Pipes::Views(CONFIGURATION_VIEWS)).then(&[fixed("compare", "How it differs from another one", In::Op).then(&[value(Value::Rollback, "The configuration to compare with").whole(show_rollback).pipes(Pipes::Views(COMPARISON))])])]),
-    fixed("secrets", "The secrets: whose, whether each has a value, and what each may be used for (never a value)", In::Op).whole(|_| Ok(Op::ShowSecrets)).pipes(Pipes::Filters),
+    fixed("secrets", "The secrets: whose, whether each has a value, and what each may be used for (never a value)", In::Op).whole(|_| Ok(Op::ShowSecrets)).pipes(Pipes::Filters).then(&[
+        fixed("allowed", "What agents may use without asking, for now: each grant, what it covers, its end", In::Op).whole(|_| Ok(Op::ShowSecretsAllowed)).pipes(Pipes::Filters),
+        fixed("waiting", "Your agent's uses of secrets that wait for your answer (request system secret approve <n>, deny <n>)", In::Op).whole(|_| Ok(Op::ShowSecretsWaiting)).pipes(Pipes::Filters),
+    ]),
     fixed("snapshots", "The snapshots of the data this machine still has, each from before a change", In::Op).whole(|_| Ok(Op::ShowSnapshots)).pipes(Pipes::Filters),
     fixed("storage", "The disks: size and use, and the system versions kept", In::Op).whole(|_| Ok(Op::ShowStorage)).pipes(Pipes::Filters),
     fixed("uptime", "How long the machine has run, its load, and its last change", In::Op).whole(|_| Ok(Op::ShowUptime)).pipes(Pipes::Filters),
@@ -295,30 +318,82 @@ static SECRET_SET: &[Node] = &[
 
 static SECRET_OWNER: &[Node] = &[fixed("user", "A person's own secret, not the system's: yours (no one else's, an administrator included, but to delete)", In::Op).then(&[value(Value::User, "Whose: yours").whole(secret)])];
 
+/// After `agent`: a person's own secret's (`user <you>`: their own agent), or for a system secret, whose agent
+/// (ADR-052, amended 2026-11-12: a system rule names each agent by its account).
+static SECRET_AGENT: &[Node] = &[
+    fixed("user", "A person's own secret, not the system's: yours (no one else's, an administrator included, but to delete)", In::Op).then(&[value(Value::User, "Whose: yours").whole(secret)]),
+    value(Value::User, "A system secret: the person whose agent may use it (theirs, torq-agent-<person>)").whole(secret),
+];
+
+/// After `model`: whose models the secret is the key of (ADR-059, ADR-064).
+static SECRET_MODEL: &[Node] = &[
+    fixed("anthropic", "Anthropic (api.anthropic.com): TorqOS puts it in the x-api-key header of your agent's requests to its model, and sends it nowhere else", In::Op).whole(secret).then(SECRET_OWNER),
+    fixed("openai", "OpenAI (api.openai.com): TorqOS puts it in the Authorization Bearer header of your agent's requests to OpenAI, and sends it nowhere else", In::Op).whole(secret).then(SECRET_OWNER),
+    fixed("openrouter", "OpenRouter (openrouter.ai): TorqOS puts it in the Authorization Bearer header of your agent's requests to OpenRouter, and sends it nowhere else", In::Op).whole(secret).then(SECRET_OWNER),
+    fixed("custom", "Custom OpenAI-compatible endpoint (the setting `torq agent endpoint`): TorqOS puts it in the Authorization Bearer header of your agent's requests there", In::Op).whole(secret).then(SECRET_OWNER),
+];
+
 /// What a secret may be used for, or by whom: given (`allow`) or taken back (`disallow`).
 static SECRET_GRANT: &[Node] = &[
-    fixed("agent", "The agent (torq-agent): it uses the secret through TorqOS, never reading it", In::Op).whole(secret).then(SECRET_OWNER),
+    fixed("agent", "An agent: it uses the secret through TorqOS, never reading it (yours, for your own secret; a person's, named, for a system secret)", In::Op).then(SECRET_AGENT),
     fixed("https", "Sent in an HTTPS header to this host, and to no other (a token)", In::Op).then(&[value(Value::Host, "The host: a DNS name (api.github.com)").whole(secret).then(SECRET_OWNER)]),
     fixed("ssh", "Signs for SSH to this host, and for no other (an SSH key)", In::Op).then(&[value(Value::Host, "The host: a DNS name (github.com)").whole(secret).then(SECRET_OWNER)]),
+    fixed("model", "The API key of a model's service, which TorqOS adds to the agent's requests to it: the agent never sees it (ADR-059)", In::Op).then(SECRET_MODEL),
+];
+
+/// `… user <user>` after a grant of uses: your own secret (no `user`: a system secret your agent is named for).
+static GRANT_OWNER: &[Node] = &[fixed("user", "Your own secret, not the system's", In::Op).then(&[value(Value::User, "Whose: yours").whole(approval)])];
+
+/// After `allow <name>`: a use its rule lets (as `disallow` takes back), or leave for your own agent to use it
+/// without asking you, for a while (ADR-051 and ADR-052 4, amended 2026-11-13 and 2026-11-16: a grant, the broker's, not a change of the rule).
+static SECRET_ALLOW: &[Node] = &[
+    fixed("agent", "An agent: it uses the secret through TorqOS, never reading it (yours, for your own secret; a person's, named, for a system secret)", In::Op).then(SECRET_AGENT),
+    fixed("for", "For <minutes>, your agent uses this one secret without asking you, whatever it reads meanwhile (it asks your password; ledgered; request system secret allow revoke ends it)", In::Op).then(&[value(Value::Minutes, "How many minutes: 1 to 480").whole(approval).then(GRANT_OWNER)]),
+    fixed("https", "Sent in an HTTPS header to this host, and to no other (a token)", In::Op).then(&[value(Value::Host, "The host: a DNS name (api.github.com)").whole(secret).then(SECRET_OWNER)]),
+    fixed("ssh", "Signs for SSH to this host, and for no other (an SSH key)", In::Op).then(&[value(Value::Host, "The host: a DNS name (github.com)").whole(secret).then(SECRET_OWNER)]),
+    fixed("model", "The API key of a model's service, which TorqOS adds to the agent's requests to it: the agent never sees it (ADR-059)", In::Op).then(SECRET_MODEL),
+];
+
+/// After `allow revoke`: which grants of yours to end. A secret that is itself named `revoke` keeps the commands it
+/// had; so a grant of a secret named `agent`, `https` or `ssh` is ended with the rest (`allow revoke`), not by name.
+static ALLOW_REVOKE: &[Node] = &[
+    fixed("agent", "The secret named revoke: an agent may use it", In::Op).then(SECRET_AGENT),
+    fixed("all", "Every grant you gave, of each secret", In::Op).whole(approval),
+    fixed("https", "The secret named revoke: sent in an HTTPS header to this host", In::Op).then(&[value(Value::Host, "The host: a DNS name (api.github.com)").whole(secret).then(SECRET_OWNER)]),
+    fixed("ssh", "The secret named revoke: signs for SSH to this host", In::Op).then(&[value(Value::Host, "The host: a DNS name (github.com)").whole(secret).then(SECRET_OWNER)]),
+    fixed("model", "The secret named revoke: the API key of a model's service", In::Op).then(SECRET_MODEL),
+    value(Value::Secret, "The grant of this secret: the system's, or with user <you> after it, your own").whole(approval).then(GRANT_OWNER),
 ];
 
 static REQUEST_SECRET: &[Node] = &[
-    fixed("allow", "Let it be used: for a host, or by the agent (one change, undoable)", In::Op).then(&[value(Value::Secret, "The secret's name").then(SECRET_GRANT)]),
-    fixed("approve", "When a person is asked before the agent uses it (a tainted session is always asked)", In::Op).then(&[value(Value::Secret, "The secret's name").then(&[
-        fixed("each-use", "Every time", In::Op).whole(secret).then(SECRET_OWNER),
-        fixed("first-use", "The first time in each of the agent's sessions", In::Op).whole(secret).then(SECRET_OWNER),
-        fixed("never", "Never: only a tainted session asks", In::Op).whole(secret).then(SECRET_OWNER),
+    fixed("allow", "Let it be used: for a host, or by the agent (one change, undoable); or, for a while, by your agent without asking you", In::Op).then(&[
+        fixed("revoke", "End what you let your agent use without asking: one secret's grant, or with nothing after it, every one (no password)", In::Op).whole(approval).then(ALLOW_REVOKE),
+        value(Value::Secret, "The secret's name").then(SECRET_ALLOW),
+    ]),
+    fixed("approve", "Whether you are asked before your agent uses it: each time, or not at all. Your agent reads text from elsewhere, which can carry instructions for it, so every secret starts with a yes at each use. Or, with a waiting use's number, your yes to it", In::Op).then(&[value(Value::Secret, "The secret's name; or the number of a use that waits for you (show system secrets waiting)").whole(approval).then(&[
+        fixed("each-use", "You are asked each time", In::Op).whole(secret).then(SECRET_OWNER),
+        fixed("without-asking", "You are never asked, whatever your agent has read: your own secret only, and it asks your password", In::Op).whole(secret).then(SECRET_OWNER),
     ])]),
     fixed("delete", "Delete its value and its rule (no undoing the value)", In::Op).then(&[value(Value::Secret, "The secret's name").whole(secret).then(SECRET_OWNER)]),
+    fixed("deny", "Your no to a use of your agent's that waits for you", In::Op).then(&[value(Value::Use, "The waiting use's number, from show system secrets waiting").whole(approval).then(&[
+        fixed("session", "And do not ask again about that secret in this session of the agent's: refused at once until the session is over, whatever you allow later (a new session asks again)", In::Op).whole(approval),
+    ])]),
     fixed("disallow", "Take back a use: a host, or the agent's (one change, undoable)", In::Op).then(&[value(Value::Secret, "The secret's name").then(SECRET_GRANT)]),
     fixed("set", "Give its value, typed here (or from a file): kept encrypted, root's alone, outside the configuration, never in the ledger", In::Op).then(&[value(Value::Secret, "Its name: letters, digits, - and _").whole(secret).then(SECRET_SET)]),
     fixed("show", "Print its value, here (it asks your password)", In::Op).then(&[value(Value::Secret, "The secret's name").whole(secret).then(SECRET_OWNER)]),
 ];
 
 static REQUEST_SYSTEM: &[Node] = &[
-    fixed("agent", "The agent (torq-agent): what it may do without asking", In::Op).then(&[fixed("trust", "For <minutes> (at most 60), the agent's untainted proposals in your own folder apply without asking — never the system's; ledgered; it asks your password", In::Op).then(&[fixed("revoke", "End your trust in the agent now", In::Op).whole(|_| Ok(Op::Request(Request::TrustRevoke))), value(Value::Minutes, "1 to 60").whole(|r| Ok(Op::Request(Request::Trust { minutes: r.number(Value::Minutes).unwrap_or(0) as u32 })))])]),
+    fixed("agent", "Your agent (torq-agent-<you>): its conversations with you", In::Op).then(&[
+        fixed("forget", "Delete the current conversation with your agent (as torq ask --forget): your next question starts a new one", In::Op).whole(|_| Ok(Op::Request(Request::AgentForget))),
+        fixed("new", "Start a new conversation and make it current (as torq ask --new)", In::Op).whole(|_| Ok(Op::Request(Request::AgentNew))),
+        fixed("session", "Make another conversation current (as torq ask --session <id>)", In::Op).then(&[value(Value::Conversation, "Its id, from show system agent sessions").whole(|r| Ok(Op::Request(Request::AgentSelect { id: r.value(Value::Conversation).unwrap_or_default().into() })))]),
+        fixed("rename", "Name a conversation: your words, which the model never overwrites", In::Op).then(&[value(Value::Conversation, "Its id, from show system agent sessions").then(&[node(Word::Terms, "The name, one line, up to 60 characters", In::Op).whole(|r| Ok(Op::Request(Request::AgentRename { id: r.value(Value::Conversation).unwrap_or_default().into(), title: r.terms.join(" ") })))])]),
+        fixed("delete", "Delete a conversation (the one being answered is stopped first; the window asks)", In::Op).then(&[value(Value::Conversation, "Its id, from show system agent sessions").whole(|r| Ok(Op::Request(Request::AgentDelete { id: r.value(Value::Conversation).unwrap_or_default().into() })))]),
+    ]),
     fixed("apply", "Apply a change someone else proposed (the agent's): it shows it and asks first", In::Op).then(&[value(Value::Change, "The proposal's number, from show system proposals").whole(|r| Ok(Op::Request(Request::Apply { proposal: r.value(Value::Change).map(|c| c.trim_start_matches('#')).unwrap_or_default().parse()? })))]),
     fixed("backup", "A backup the configuration declares (services restic backups)", In::Op).then(&[fixed("key", "Give its key, typed here: kept root's alone, outside the configuration, never in the ledger (it asks your password)", In::Op).then(&[value(Value::Backup, "The backup's name, from show system backups").whole(|r| Ok(Op::Request(Request::BackupKey { name: r.value(Value::Backup).unwrap_or_default().into() })))])]),
+    fixed("decline", "Decline a waiting proposal: it is never applied after (your own folder's, or your agent's; anyone else's asks an administrator's password)", In::Op).then(&[value(Value::Change, "The proposal's number, from show system proposals").whole(|r| Ok(Op::Request(Request::Decline { proposal: r.value(Value::Change).map(|c| c.trim_start_matches('#')).unwrap_or_default().parse()? })))]),
     fixed("desktop", "Your desktop (COSMIC's settings), kept in your own configuration", In::Op).then(&[
         fixed("save", "Save it now: what you changed goes into your configuration (no password; one change, undoable)", In::Op).whole(|_| Ok(Op::Request(Request::DesktopSave))),
         fixed("saving", "When it is saved", In::Op).then(&[
@@ -331,7 +406,7 @@ static REQUEST_SYSTEM: &[Node] = &[
     fixed("pull", "Load the configuration waiting on the remote (its incoming branch) into the candidate: nothing changes until you commit it", In::Op).whole(|_| Ok(Op::Request(Request::Pull))),
     fixed("remote", "The configuration's remote", In::Op).then(&[fixed("clear", "Clear its alarm, having looked into it (ledgered; raised again if still true)", In::Op).whole(|_| Ok(Op::Request(Request::RemoteClear))), fixed("key", "This machine's key for it, to add to the repository as a deploy key (made the first time)", In::Op).whole(|_| Ok(Op::Request(Request::RemoteKey)))]),
     fixed("repair", "Return a machine changed outside TorqOS to its last configuration (it asks first)", In::Op).whole(|_| Ok(Op::Request(Request::Repair))),
-    fixed("restore", "Put a path back from a backup, as its owner: what is there now is set aside, not lost (it asks your password)", In::Op).then(&[value(Value::Backup, "The backup's name, from show system backups").then(&[value(Value::Snapshot, "A snapshot's id, from show system backups — or, for the newest, the path").whole(restore).then(&[value(Value::File, "The path, under /home or /var/lib").whole(restore)])])]),
+    fixed("restore", "Put a path back from a backup, as its owner: what is there now is set aside, not lost (it asks your password)", In::Op).then(&[value(Value::Backup, "The backup's name, from show system backups").then(&[value(Value::Snapshot, "A snapshot's id, from show system backups, or latest — or, for the newest, the path").whole(restore).then(&[value(Value::File, "The path, under /home or /var/lib").whole(restore)])])]),
     fixed("revert", "Undo one change: a new change that reverses it (it asks first, unless it only touches your own settings)", In::Op).then(&[value(Value::Change, "The change's number, from show system ledger").whole(|r| Ok(Op::Request(Request::Revert { change: r.value(Value::Change).map(|c| c.trim_start_matches('#')).unwrap_or_default().parse()? })))]),
     fixed("secret", "A secret: a token or an SSH key, kept encrypted, that the agent may use and never read", In::Op).then(REQUEST_SECRET),
     fixed("snapshot", "The data as it was before a change", In::Op).then(&[fixed("delete", "Delete one, for the room or for what is in it: on the record first, and there is no undoing it (it asks your password)", In::Op).then(&[value(Value::Change, "The change's number, from show system snapshots").whole(|r| Ok(Op::Request(Request::SnapshotDelete { change: r.value(Value::Change).map(|c| c.trim_start_matches('#')).unwrap_or_default().parse()? })))]), fixed("restore", "Put a path back, as its owner: what is there now is set aside, not lost (it asks your password)", In::Op).then(&[value(Value::Change, "The change's number, from show system snapshots").then(&[value(Value::File, "The path, under /home or /var/lib").whole(|r| Ok(Op::Request(Request::RestoreData { change: r.value(Value::Change).map(|c| c.trim_start_matches('#')).unwrap_or_default().parse()?, path: r.value(Value::File).map(String::from).unwrap_or_default() })))])]), fixed("take", "Take one now, before work you may think better of (it asks your password)", In::Op).whole(|_| Ok(Op::Request(Request::SnapshotTake)))]),
@@ -363,13 +438,13 @@ static COMMIT_FIRST: &[Node] = &[
     fixed("at", "Commit at a time: approved now, applied then (clear system commit cancels it)", In::Cf).once().then(&AT),
     fixed("check", "Check the candidate evaluates, without committing", In::Cf).once().whole(commit).pipes(Pipes::Steps),
     fixed("comment", "Commit, with a comment for the log", In::Cf).once().then(&COMMENT),
-    fixed("confirmed", "Commit, rolled back unless confirmed within minutes (default 10)", In::Cf).once().whole(commit).pipes(Pipes::Steps).then(&CONFIRMED),
+    fixed("confirmed", "Commit, rolled back unless confirmed within <minutes> (default 10)", In::Cf).once().whole(commit).pipes(Pipes::Steps).then(&CONFIRMED),
 ];
 static COMMIT_MORE: [Node; 4] = [
     fixed("and-quit", "Commit, then leave configuration mode", In::Cf).once().whole(commit).pipes(Pipes::Steps).then(&COMMIT_MORE),
     fixed("at", "Commit at a time: approved now, applied then (clear system commit cancels it)", In::Cf).once().then(&AT),
     fixed("comment", "Commit, with a comment for the log", In::Cf).once().then(&COMMENT),
-    fixed("confirmed", "Commit, rolled back unless confirmed within minutes (default 10)", In::Cf).once().whole(commit).pipes(Pipes::Steps).then(&CONFIRMED),
+    fixed("confirmed", "Commit, rolled back unless confirmed within <minutes> (default 10)", In::Cf).once().whole(commit).pipes(Pipes::Steps).then(&CONFIRMED),
 ];
 static COMMENT: [Node; 1] = [value(Value::Text, "What the change is for").whole(commit).pipes(Pipes::Steps).then(&COMMIT_MORE)];
 static AT: [Node; 1] = [value(Value::Time, "HH:MM (today, or tomorrow if it has passed), \"YYYY-MM-DD HH:MM\" (local), or RFC 3339; within 30 days").whole(commit).pipes(Pipes::Steps).then(&COMMIT_MORE)];
@@ -401,6 +476,16 @@ fn offered(what: &str, allowed: &[Display], d: Option<Display>) -> Result<Option
     }
 }
 
+/// `show system agent activity [day <day> | conversation <id>]`.
+fn activity(r: &Read) -> Result<Op> {
+    use crate::agent::activity::View;
+    Ok(Op::ShowAgentActivity(match (r.value(Value::Day), r.value(Value::Conversation)) {
+        (Some(d), _) => View::Day(d.to_string()),
+        (None, Some(c)) => View::Conversation(c.to_string()),
+        (None, None) => View::Days,
+    }))
+}
+
 fn show_candidate(r: &Read) -> Result<Op> {
     if r.compare {
         if !r.path.is_empty() {
@@ -430,8 +515,10 @@ fn secret(r: &Read) -> Result<Op> {
             Grant::Https(host())
         } else if r.has("ssh") {
             Grant::Ssh(host())
+        } else if r.has("model") {
+            Grant::Model(torq_wire::secrets::Provider::ALL.into_iter().find(|p| r.has(p.word())).unwrap_or(torq_wire::secrets::Provider::Anthropic))
         } else {
-            Grant::Agent
+            Grant::Agent((!r.has("user")).then(|| r.value(Value::User).map(String::from)).flatten())
         }
     };
     let act = if r.has("allow") {
@@ -439,7 +526,7 @@ fn secret(r: &Read) -> Result<Op> {
     } else if r.has("disallow") {
         Act::Disallow(grant())
     } else if r.has("approve") {
-        Act::Approve(["each-use", "first-use", "never"].into_iter().find(|w| r.has(w)).and_then(Approve::from_word).unwrap_or_default())
+        Act::Approve(["each-use", "without-asking"].into_iter().find(|w| r.has(w)).and_then(Approve::from_word).unwrap_or_default())
     } else if r.has("set") && r.has("file") {
         Act::SetFile(r.value(Value::File).unwrap_or_default().to_string())
     } else if r.has("set") {
@@ -449,7 +536,36 @@ fn secret(r: &Read) -> Result<Op> {
     } else {
         Act::Delete
     };
-    Ok(Op::Request(Request::Secret { name: r.value(Value::Secret).unwrap_or_default().into(), user: r.value(Value::User).map(String::from), act }))
+    // The owner is the person after `user`; a person named after `agent` alone is whose agent (a system secret).
+    let user = r.has("user").then(|| r.value(Value::User).map(String::from)).flatten();
+    // A secret named as the word of `allow` (`revoke`) is read as that word, and is the secret here.
+    let name = r.value(Value::Secret).unwrap_or(if r.has("revoke") { "revoke" } else { "" });
+    Ok(Op::Request(Request::Secret { name: name.into(), user, act }))
+}
+
+
+/// `request system secret allow <name> for <minutes>`,
+/// `allow revoke [<name>|all]`, `approve <n>` and `deny <n>`, from the words read.
+fn approval(r: &Read) -> Result<Op> {
+    use crate::secrets::Approval;
+    let number = |w: &str| w.trim_start_matches('#').parse::<u64>().ok().filter(|n| *n > 0);
+    let a = if r.has("deny") {
+        Approval::Answer { n: r.value(Value::Use).and_then(number).unwrap_or_default(), approved: false, rest: r.has("session") }
+    } else if r.has("approve") {
+        let Some(n) = r.value(Value::Secret).and_then(number) else {
+            bail!("`approve <n>` answers a use that waits, by its number (show system secrets waiting); whether a secret asks is `approve <name> each-use|without-asking`");
+        };
+        Approval::Answer { n, approved: true, rest: false }
+    } else if r.has("revoke") {
+        Approval::Revoke { name: r.value(Value::Secret).map(String::from), user: r.value(Value::User).map(String::from) }
+    } else {
+        let minutes = r.number(Value::Minutes).map(|m| m as u32).unwrap_or_default();
+        if !(1..=480).contains(&minutes) {
+            bail!("such a grant lasts 1 to 480 minutes");
+        }
+        Approval::Grant { name: r.value(Value::Secret).unwrap_or_default().into(), user: r.value(Value::User).map(String::from), minutes }
+    };
+    Ok(Op::Request(Request::SecretApproval(a)))
 }
 
 fn interfaces(r: &Read) -> Result<Op> {
@@ -801,6 +917,7 @@ fn apply_pipes(node: &Node, segments: &mut [Vec<String>], read: &mut Read, befor
                 read.display = Some(match view.as_str() {
                     "set" => Display::Set,
                     "detail" => Display::Detail,
+                    "defaults" => Display::Defaults,
                     _ => Display::Diff,
                 });
             }
@@ -853,7 +970,7 @@ pub struct Line {
 
 /// Read a whole line.
 pub fn read_line(mode: Mode, w: &[String]) -> Result<Line> {
-    let bar = w.iter().position(|x| x == "|").unwrap_or(w.len());
+    let bar = crate::session::pipe_at(w).unwrap_or(w.len());
     let mut walked = walk(mode, &w[..bar])?;
     let Some(node) = walked.node().filter(|n| n.whole.is_some()) else { return Err(short(&walked).into()) };
     let mut segments: Vec<Vec<String>> = if bar < w.len() { w[bar + 1..].split(|x| x == "|").map(<[String]>::to_vec).collect() } else { vec![] };
@@ -912,7 +1029,7 @@ pub fn pipe_help(mode: Mode, words: &[String]) -> Option<String> {
 /// command's own pipes, then the filters; after `| display`, the views; after `| compare rollback`,
 /// a configuration; after a filter's name, what it needs (its own options: not offered).
 pub fn pipe_next(mode: Mode, words: &[String]) -> Vec<(String, String, Option<Value>)> {
-    let Some(bar) = words.iter().position(|x| x == "|") else { return vec![] };
+    let Some(bar) = crate::session::pipe_at(words) else { return vec![] };
     let Ok(mut walked) = walk(mode, &words[..bar]) else { return vec![] };
     let Some(node) = walked.node().filter(|n| n.whole.is_some() && n.pipes != Pipes::None) else { return vec![] };
     let mut segments: Vec<Vec<String>> = words[bar + 1..].split(|x| x == "|").map(<[String]>::to_vec).collect();
@@ -945,6 +1062,7 @@ pub fn pipe_next(mode: Mode, words: &[String]) -> Vec<(String, String, Option<Va
         [d] if d == "display" && filters.is_empty() => views(node, &walked.read).into_iter().map(|v| {
             let help = match v.as_str() {
                 "set" => "As set commands",
+                "defaults" => "What the settings are when nothing sets them (NixOS's defaults, plain values only)",
                 "detail" if node.pipes == Pipes::Candidate || matches!(node.pipes, Pipes::Views(x) if x.contains(&Display::Set)) => "With the files and commit behind it",
                 "detail" if node.pipes == Pipes::Steps => "Each step as it happens, how long it took, and Nix's and the broker's own output",
                 "detail" => "With the commits and store paths behind it",

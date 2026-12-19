@@ -2,7 +2,7 @@
 name = "torq-settings"
 version = "0.3.2"
 edition = "2024"
-description = "TorqOS Settings: torqcli in a COSMIC window, TorqOS in its panel, and SSH tunnels (ADR-045 2, ADR-049, ADR-050)"
+description = "TorqOS Settings: torqcli in a COSMIC window, TorqOS in its panel, SSH tunnels, and the person's agent (ADR-045 2, ADR-049, ADR-050, ADR-051 4)"
 license = "Apache-2.0"
 publish = false
 
@@ -12,13 +12,19 @@ anyhow = "1"
 torq = { path = "../cli" }
 # COSMIC's notifications, from the panel's applet (ADR-049 4).
 zbus = "5"
+# COSMIC's dock settings are RON in cosmic-config; these are their shapes (the dock reads them live).
+serde = { version = "1", features = ["derive"] }
+# The Markdown viewer watches its file with inotify (`notify`), no polling (ADR-066); the parse cache it
+# shows is the agent's own (`markdown.rs`).
+notify = "8"
 
 # COSMIC's toolkit, at the revision COSMIC's own Settings 1.11.0 uses (the desktop's, ADR-045 amended).
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic"
 rev = "430f3d48a97d8779f9c1985473912e594ccca1ae"
 default-features = false
-features = ["winit", "tokio", "dbus-config", "multi-window", "applet"]
+# applet-token: the agent's applet raises its window (an activation token); single-instance: one agent window a person.
+features = ["winit", "tokio", "dbus-config", "multi-window", "applet", "applet-token", "single-instance", "markdown", "xdg-portal"]
 
 # The window, and TorqOS in COSMIC's panel (ADR-049).
 [[bin]]
@@ -37,3 +43,33 @@ path = "src/tunnel.rs"
 [[bin]]
 name = "torq-tunnels"
 path = "src/tunnels.rs"
+
+# The person's agent (ADR-051 4): its panel applet, beside TorqOS's, and its window.
+[[bin]]
+name = "torq-agent-applet"
+path = "src/agent_applet.rs"
+
+[[bin]]
+name = "torq-agent-ui"
+path = "src/agent_ui.rs"
+
+# A crash of the person's, offered to their agent when they say so (ADR-051 4, step 4): their own user service.
+[[bin]]
+name = "torq-crash-watch"
+path = "src/crash_watch.rs"
+
+# The person's agent on the screen's edge (ADR-065, step 1): one layer-shell surface, no window.
+[[bin]]
+name = "torq-agent-dock"
+path = "src/dock.rs"
+
+# How the panel starts the applets above: it runs one as a child and turns a death by a signal into an exit with a
+# code, which is what the panel starts an applet again after.
+[[bin]]
+name = "torq-applet-run"
+path = "src/applet_run.rs"
+
+# Markdown documents, first-class (ADR-066): the viewer, its Quick Look, and `--check`.
+[[bin]]
+name = "torq-markdown"
+path = "src/markdown_viewer.rs"

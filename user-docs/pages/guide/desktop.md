@@ -35,14 +35,17 @@ laptop; leave both off unless you want them.
 
 **TorqOS Settings** is `torqcli` in a COSMIC window, in the application menu. It shows the
 configuration tree, your candidate, commits, the history, rollback, changes waiting for you to
-approve, alarms and backups. It talks to the same broker as the command line and offers only
+approve, alarms and backups, and, after 0.4.0-rc1, the
+[secrets](../reference/security.md#secrets-for-the-agent-and-programs) that programs and the agent
+use (never their values). It talks to the same broker as the command line and offers only
 things the command line can do, so anything you do there is the same change as the matching
 `torqcli` command, in the same ledger.
 
 **The TorqOS panel applet** sits in COSMIC's panel by default. It shows the machine's state at a
 glance: a confirmed commit waiting for you, a log-out or restart that a switch needs, an alarm,
 proposals waiting, an uncommitted draft. It changes nothing by itself; it points you to TorqOS
-Settings, or confirms a commit when you ask.
+Settings, or confirms a commit when you ask. It is also where you answer when your agent asks to use a
+secret: see [When your agent asks to use a secret](../reference/security.md#when-your-agent-asks-to-use-a-secret).
 
 **The SSH tunnels applet** is in COSMIC's list of applets, not in the default panel (add it in
 COSMIC's panel settings). It starts, stops and adds your own SSH tunnels. See
@@ -54,6 +57,19 @@ dialog shows the broker's own description of the change. No dialog is a trusted 
 that can draw a window could imitate it. The password is refused if it is sent to the broker from
 the desktop directly, so a copy taken by an imitation cannot be replayed there (KNOWN-GAPS 6zw in
 the repository).
+
+**Markdown documents** open in TorqOS Markdown: double-click a `.md` (or **Open With → TorqOS
+Markdown**). It shows the formatted document in a readable column, code blocks in monospace, a
+**Source** button for the text itself, and redraws itself when the file changes. A link to another
+Markdown file opens in the same window (**←** goes back); an `https` link opens your browser; other
+links are shown but not opened. An image is shown when it is a file beside (or below) the document —
+remote images are never fetched. In COSMIC Files, **right-click → Quick Look** opens it in a compact
+window: Space or Escape closes it. Space in COSMIC Files itself still opens COSMIC's own gallery of the
+selected files; COSMIC gives no way to make it preview a document. `torq-markdown file.md` opens one
+from a terminal, and `torq-markdown --check file.md` prints what it holds without drawing anything.
+A person's own default application for `text/markdown`, and their own COSMIC Files context actions,
+still win. `set torq desktop markdown enable false` keeps the program but drops TorqOS's default
+handler and its Quick Look action.
 
 ## Your desktop settings are saved
 
@@ -74,7 +90,9 @@ For the second, `request system desktop save` first, then undo.
   refuses them if anything tries to save them. Their settings stay where they are, in your home.
 - Settings that belong to the machine rather than to you (which display the panel is on, when the
   machine sleeps) are left out, and so is what COSMIC writes by itself (the screenshot tool's last
-  area). A save happens only when you changed something.
+  area). A save happens only when you changed something. A setting that keeps changing at every
+  check (three in a row) waits until it holds still, so a program rewriting one of COSMIC's settings
+  by itself cannot commit every 15 minutes; `request system desktop save` saves it at any time.
 
 !!! warning "What is saved is readable by every account"
     The configuration repository can be read by every account on the machine, and by a remote if you
@@ -94,10 +112,15 @@ For the second, `request system desktop save` first, then undo.
 ## Limits
 
 - **One machine so far.** Other hardware may behave differently.
-- **An applet that exits stays gone** until the panel restarts (or you log in again). If the TorqOS
-  applet crashes, TorqOS is missing from the panel, and the approval dialog's automatic restart
-  depends on the applet running, until then. Log out and in again to bring it back. (A terminal's
-  commands still start the dialog themselves.)
+- **An applet that crashes is started again, mostly.** The panel starts the TorqOS applets again when they
+  fail, or when a signal ends them (an abort, a kill), through a small program that runs each one. If
+  that small program itself is killed, or an applet crashes about twenty times in one login, TorqOS is
+  missing from the panel, and so is the approval dialog's automatic restart, until the panel restarts or
+  you log in again. Log out and in again to bring it back. (A terminal's commands still start the dialog
+  themselves.)
+- **What fails is said.** If your desktop cannot be saved (or TorqOS refuses the save), a setting
+  cannot be put on your desktop, or your apps cannot be brought back, the applet tells you why in a
+  notification and in its menu, until it works.
 - **The lid.** Some laptop panels cannot wake from suspend (the owner's OLED display is one). For
   those, `set torq desktop dimInsteadOfSuspend true` makes the machine never suspend: closing the lid
   locks it and turns the display fully down, and opening it brings the brightness back. It is off by

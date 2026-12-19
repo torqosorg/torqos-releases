@@ -1,6 +1,6 @@
-//! Doctor mode's tools (ADR-042): read-only, all of them, and nothing else. The set is closed — an
-//! enum, matched by exact name — so a tool the model names that is not here (`propose`, `commit`, a
-//! shell) does not exist to be called. Each runs a fixed program by its absolute path, with its
+//! TorqOS's tools for an agent (ADR-042, ADR-051 7; offered by torq-mcp): six that only read, and one that
+//! proposes. The set is closed — an enum, matched by exact name — so a tool the model names that is not here
+//! (`commit`, a shell) does not exist to be called. Each runs a fixed program by its absolute path, with its
 //! arguments as separate words (no shell), from parameters checked against narrow patterns: what a
 //! log said, the model repeating it, cannot become a command, an option or a second torqcli command.
 
@@ -19,9 +19,8 @@ pub const TORQCLI: &str = "/run/current-system/sw/bin/torqcli";
 /// What a tool returns to the model, at most (the last of it, for a log).
 pub const MAX_OUTPUT: usize = 16_000;
 
-/// Every tool the agent has. Doctor mode's (`ALL`) only read; `Propose` (propose mode alone,
-/// ADR-042, 6) proposes a change through torqcli as the agent — which stops at the proposal: a
-/// person applies it.
+/// Every tool the agent has. Those of `ALL` only read; `Propose` (ADR-042, 6) proposes a change through
+/// torqcli as the agent — which stops at the proposal: a person applies it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tool {
     Journal,
@@ -53,7 +52,34 @@ pub trait Host {
     fn session(&self, args: &[&str]) -> Result<String>;
 }
 
+/// A tool's tier (AI-LAYER.md, "Permission tiers"): what calling it may do. A tool added later says its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    /// Reads, and changes nothing (`observe`).
+    Observe,
+    /// Proposes a change and stops there: the broker judges the change's own tier (user or system) and
+    /// refuses what the agent may not propose; a person applies it.
+    Propose,
+}
+
+impl Tier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tier::Observe => "observe",
+            Tier::Propose => "propose",
+        }
+    }
+}
+
 impl Tool {
+    /// Its tier: every read-only tool observes; `propose_change` proposes.
+    pub fn tier(self) -> Tier {
+        match self {
+            Tool::Propose => Tier::Propose,
+            Tool::Journal | Tool::Hardware | Tool::Configuration | Tool::Ledger | Tool::Alarms | Tool::Options => Tier::Observe,
+        }
+    }
+
     pub const ALL: [Tool; 6] = [Tool::Journal, Tool::Hardware, Tool::Configuration, Tool::Ledger, Tool::Alarms, Tool::Options];
 
     pub fn name(self) -> &'static str {
@@ -75,13 +101,14 @@ impl Tool {
 
     /// Whether what it returns is untrusted text — written by anyone who can log, a USB device's
     /// descriptor, a proposal's reason, a configuration value (a network's name, a description,
-    /// a file someone attached) — so a session that read it is tainted (AI-LAYER.md). Only NixOS's
-    /// own option docs are not.
+    /// a file someone attached) — so the broker is told the session read it, for the person who reads
+    /// what it proposes (AI-LAYER.md). Only NixOS's own option docs are not.
     pub fn taints(self) -> bool {
         !matches!(self, Tool::Options)
     }
 
-    fn describe(self) -> (&'static str, Value) {
+    /// What the tool is said to do, and its parameters' JSON schema (as MCP gives it).
+    pub fn describe(self) -> (&'static str, Value) {
         let none = json!({ "type": "object", "properties": {}, "additionalProperties": false });
         match self {
             Tool::Journal => ("Read the system journal (journalctl), newest last. Untrusted text.", json!({
@@ -118,7 +145,7 @@ impl Tool {
             Tool::Propose => ("Propose one change to the configuration, for a person to apply: settings to set and to delete, as words of the tree, and why. It is never applied by this: a person reads it and applies it (`request system apply <n>`); the broker refuses what the agent may not propose. Only what you were asked for.", json!({
                 "type": "object",
                 "properties": {
-                    "reason": { "type": "string", "description": "one line, at most 200 characters: letters, digits, spaces and , . : ( ) _ / + -" },
+                    "reason": { "type": "string", "description": "one line, at most 200 characters: letters, digits, spaces and , . : ( ) _ / + - only (no apostrophes or quotes)" },
                     "set": { "type": "array", "maxItems": 8, "items": { "type": "object", "properties": {
                         "path": { "type": "string", "description": "words of the tree, e.g. \"users viper packages\" or \"networking wireless enable\"" },
                         "value": { "type": ["string", "integer", "boolean"], "description": "one value: a word (a package's name), a number, true or false" }
@@ -129,14 +156,6 @@ impl Tool {
                 "additionalProperties": false
             })),
         }
-    }
-
-    /// The tools as the chat API is told them.
-    pub fn definitions(offered: &[Tool]) -> Value {
-        Value::Array(offered.iter().map(|t| {
-            let (description, parameters) = t.describe();
-            json!({ "type": "function", "function": { "name": t.name(), "description": description, "parameters": parameters } })
-        }).collect())
     }
 
     /// The tool's parameters checked, as what it will do. Anything not in its schema is refused.
@@ -200,7 +219,7 @@ impl Tool {
                 Action::Run(vec![(PathBuf::from(JOURNALCTL), a)])
             }
             Tool::Hardware => {
-                let bin = |p: &str| PathBuf::from(format!("{}/{p}", option_env!("TORQ_DOCTOR_BIN").unwrap_or("/run/current-system/sw/bin")));
+                let bin = |p: &str| PathBuf::from(format!("{}/{p}", option_env!("TORQ_TOOLS_BIN").unwrap_or("/run/current-system/sw/bin")));
                 let r = |p: &str, a: &[&str]| (bin(p), a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
                 Action::Run(match text("what")? {
                     Some("pci") => vec![r("lspci", &["-nnk"])],
@@ -342,9 +361,30 @@ pub fn perform(action: &Action, host: &dyn Host, schema: &Path, session: &str) -
 pub const MAX_PROGRAM_BYTES: usize = 1 << 20;
 /// How long a tool's program may run.
 pub const PROGRAM_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a proposal may take: torqcli evaluates the configuration before it proposes, and under a
-/// person's trust the broker applies it then and there — a build and a switch.
-pub const PROPOSE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long a proposal may take: the broker has the change checked before it records it (ADR-056), an evaluation
+/// or two (the change, and if it is found not valid the configuration as it is), which the broker gives up on
+/// within eleven and a quarter minutes: its turn at the checker, 30 seconds, and 320 seconds for each run.
+pub const PROPOSE_TIMEOUT: Duration = Duration::from_secs(12 * 60);
+
+/// What torqcli's output says of a proposal it was given to make: made (its number), cut short (it may have been
+/// made: the broker alone knows), or not made (torqcli said why, or failed before the broker).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Proposed {
+    Made(u64),
+    Unknown,
+    Not,
+}
+
+/// torqcli's word, from its output: "proposed as #<n>" when the broker took it.
+pub fn proposed(output: &str) -> Proposed {
+    if let Some(n) = output.split("proposed as #").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok()) {
+        return Proposed::Made(n);
+    }
+    if output.contains("\n[stopped: ") {
+        return Proposed::Unknown;
+    }
+    Proposed::Not
+}
 
 /// Run `cmd`, its input closed, in a process group of its own; its standard output and error
 /// together, read only up to `cap` bytes — past that, or past `timeout`, the whole group is killed
@@ -414,10 +454,10 @@ pub fn bounded(mut cmd: Command, cap: usize, timeout: Duration) -> Result<String
 mod tests {
     use super::*;
 
-    /// The doctor's limits as numbers: changing one is a decision (the audit of 0.3.0).
+    /// The tools' limits as numbers: changing one is a decision (the audit of 0.3.0).
     #[test]
     fn the_limits_are_these_numbers() {
-        assert_eq!((PROGRAM_TIMEOUT.as_secs(), PROPOSE_TIMEOUT.as_secs()), (30, 30 * 60));
+        assert_eq!((PROGRAM_TIMEOUT.as_secs(), PROPOSE_TIMEOUT.as_secs()), (30, 12 * 60));
     }
 
     #[test]
@@ -451,7 +491,7 @@ mod tests {
             };
             match t.plan(&args).unwrap() {
                 Action::Options(_) => {}
-                Action::Propose(_) => panic!("doctor mode has no tool that proposes"),
+                Action::Propose(_) => panic!("none of the reading tools proposes"),
                 Action::Run(steps) => for (p, a) in steps {
                     let p = p.file_name().unwrap().to_str().unwrap().to_string();
                     match p.as_str() {
@@ -546,8 +586,11 @@ mod tests {
         ] {
             assert!(Tool::Propose.plan(&bad).is_err(), "{bad}");
         }
-        // Not among doctor mode's tools: offered only in propose mode.
+        // Not among the tools that only read.
         assert!(!Tool::ALL.contains(&Tool::Propose));
+        // Each tool's tier: the read-only ones observe; this one proposes.
+        assert!(Tool::ALL.iter().all(|t| t.tier() == Tier::Observe));
+        assert_eq!(Tool::Propose.tier().name(), "propose");
         assert!(Tool::Propose.taints(), "what torqcli says back is not the agent's own text");
     }
 

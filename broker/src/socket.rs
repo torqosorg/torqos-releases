@@ -12,8 +12,13 @@ use anyhow::{bail, Context, Result};
 // The socket's words, shared with its callers (ADR-044).
 pub use torq_wire::socket::{Frame, Request, NEED_PASSWORD, SOCKET};
 
-/// The agent's account (ADR-035): whatever arrives from it is the agent.
-pub const AGENT: &str = "torq-agent";
+/// What every agent account's name begins with: `torq-agent-<person>` (ADR-051 3). A name is not
+/// what makes an account an agent — the broker's map is (`caller`) — but no agent is named otherwise.
+pub const AGENT_PREFIX: &str = "torq-agent-";
+/// What the account a person's projects' VMs run as is named: `torq-project-<person>` (ADR-062, amended 2026-12-18;
+/// modules/agent-guest.nix). It asks the broker nothing (`gate`): what runs as it is a hypervisor and its shares, and
+/// what could ever speak through it is a project's code.
+pub const PROJECT_PREFIX: &str = "torq-project-";
 /// The PAM service a system change's password is checked against (modules/broker.nix).
 pub const PAM_SERVICE: &str = "torq-approve";
 /// The group whose members may approve a system change (with their password).
@@ -35,7 +40,9 @@ pub const TIMEOUT_SECONDS: u64 = 10;
 pub struct Caller {
     pub uid: u32,
     pub name: String,
-    pub agent: bool,
+    /// The person this account is the agent of: it is in the broker's map of agents
+    /// (/etc/torq/broker.json, `torq.agent.people`) and is not a person's uid. None: not an agent.
+    pub agent_for: Option<String>,
     pub admin: bool,
     /// A normal account (NixOS gives people uids from 1000): not a service's, which proposes nothing.
     pub person: bool,
@@ -55,13 +62,16 @@ pub enum Gate {
 pub struct Change {
     pub tier: Tier,
     pub files: Vec<String>,
+    /// Whether it newly makes a secret of a person's own `without-asking` (a proposal's `standing`): theirs to
+    /// do, with their password.
+    pub standing: bool,
 }
 
 /// Flags no caller may send: the broker's settings (they are /etc/torq/broker.json's), who is
 /// asking and who approves (the kernel's), and files (they come in the request).
 const NOT_FROM_CALLERS: &[&str] = &[
     "--repo", "--state-dir", "--rebuild-cmd", "--build-cmd", "--activate-cmd", "--boot-cmd", "--schedule-cmd",
-    "--commit-at-cmd", "--commit-at-cancel-cmd", "--current-system", "--system-profile", "--actor", "--approved-by", "--diff", "--hash-file", "--key-file", "--value-file",
+    "--commit-at-cmd", "--commit-at-cancel-cmd", "--check-cmd", "--current-system", "--system-profile", "--actor", "--agent", "--approved-by", "--diff", "--hash-file", "--key-file", "--value-file",
 ];
 
 /// Refuse arguments that name the caller, a file, or the broker's settings.
@@ -75,8 +85,10 @@ pub fn check_args(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The account with `uid`, from /etc/passwd's text; an admin if /etc/group's `wheel` lists it.
-pub fn caller(uid: u32, passwd: &str, group: &str) -> Result<Caller> {
+/// The account with `uid`, from /etc/passwd's text; an admin if /etc/group's `wheel` lists it; an
+/// agent if `agents` (the broker's map, agent account → person) names it and its uid is no person's —
+/// a person's account is never an agent, whatever it is called.
+pub fn caller(uid: u32, passwd: &str, group: &str, agents: &crate::agent::Limits) -> Result<Caller> {
     let name = passwd
         .lines()
         .filter_map(|l| {
@@ -94,12 +106,14 @@ pub fn caller(uid: u32, passwd: &str, group: &str) -> Result<Caller> {
         let f: Vec<&str> = l.split(':').collect();
         f.len() == 4 && f[0] == ADMINS && f[3].split(',').any(|m| m == name)
     });
-    Ok(Caller { uid, agent: name == AGENT, person: (PEOPLE_UIDS).contains(&uid), name, admin })
+    let person = PEOPLE_UIDS.contains(&uid);
+    let agent_for = if person { None } else { agents.serves(&name).map(String::from) };
+    Ok(Caller { uid, agent_for, person, name, admin })
 }
 
 /// Read-only commands: open to every account (the ledger says what changed, never a secret: a
 /// password's hash is kept outside it).
-const OBSERVE: &[&str] = &["log", "verify", "status", "show", "remote", "snapshots", "backups", "scheduled", "session", "trust", "secrets"];
+const OBSERVE: &[&str] = &["log", "verify", "status", "show", "remote", "snapshots", "backups", "scheduled", "session", "secrets", "secret-grants"];
 
 /// What `cmd` needs from `who`: `change` is what it acts on (`apply`, `revert`), `user` whose
 /// password it sets (`password`). An `apply --confirm` is `apply-confirmed`: while it waits, no
@@ -109,9 +123,24 @@ pub fn gate(who: &Caller, cmd: &str, change: Option<&Change>, user: Option<&str>
         if who.admin {
             Gate::Password
         } else {
-            Gate::Refused(format!("{} is not an administrator ({ADMINS}): a system change is theirs to approve", who.name))
+            Gate::Refused(format!("{} is not an administrator of this machine: a system change needs one", who.name))
         }
     };
+    // The account a person's projects' VMs run as is refused everything, before anything else is looked at (ADR-062,
+    // amended 2026-12-18): held more strictly than an agent, which may propose and read the ledger. It proposes nothing,
+    // approves nothing, uses and answers for no secret, and is shown nothing; whatever the broker's map says of it.
+    // (A person is never named so: modules/agent.nix asserts it; one who were is a person, by their uid.)
+    if !who.person && who.name.starts_with(PROJECT_PREFIX) {
+        return Gate::Refused(format!("{} is the account of a person's projects' VMs: it asks the broker nothing", who.name));
+    }
+    // A model's key is the model proxy's to ask, and it asks nothing else (ADR-059): the proxy adds the key to the
+    // requests of the agent the kernel named to it, so its word for which agent adds no trust it does not have.
+    if who.name == torq_wire::secrets::MODEL_PROXY && !who.person {
+        return if cmd == "secret-model-key" { Gate::Open } else { Gate::Refused("the model proxy asks for a model's key, and nothing else".into()) };
+    }
+    if cmd == "secret-model-key" {
+        return Gate::Refused("a model's key is asked by the model proxy alone".into());
+    }
     // A use of a secret is the secrets daemon's to ask, and it asks nothing else (ADR-052): who the use is for,
     // the broker reads from the kernel itself.
     if who.name == torq_wire::secrets::DAEMON {
@@ -123,7 +152,7 @@ pub fn gate(who: &Caller, cmd: &str, change: Option<&Change>, user: Option<&str>
     if OBSERVE.contains(&cmd) {
         return Gate::Open;
     }
-    if who.agent {
+    if who.agent_for.is_some() {
         // It proposes, and keeps the broker told of what its sessions read (session.rs).
         return if matches!(cmd, "propose" | "session-start" | "session-taint") {
             Gate::Open
@@ -136,20 +165,29 @@ pub fn gate(who: &Caller, cmd: &str, change: Option<&Change>, user: Option<&str>
     if !who.person {
         return Gate::Refused(format!("{} is not a person's account: only people, and the agent, propose changes", who.name));
     }
-    // A person's secrets' rules are theirs alone (ADR-052): an administrator's password applies, schedules or
+    // A person's secrets' rules and projects are theirs alone (ADR-052, ADR-062): an administrator's password applies, schedules or
     // undoes no change to anyone else's. What the agent may do with a secret is its owner's to say.
     if let (Some(c), "apply" | "apply-confirmed" | "revert" | "schedule") = (change, cmd) {
-        if let Some(f) = c.files.iter().find(|f| others_secret_rules(&who.name, f)) {
-            return Gate::Refused(format!("{f}: a person's secrets are theirs alone to change"));
+        if let Some((f, what)) = c.files.iter().find_map(|f| policy::personal(f).filter(|(owner, _)| *owner != who.name).map(|(_, what)| (f, what))) {
+            return Gate::Refused(format!("{f}: a person's {what} are theirs alone to change"));
         }
     }
     match cmd {
         "propose" => Gate::Open,
         // A session is the agent's: its record is its reports, and no one else's.
         "session-start" | "session-taint" => Gate::Refused("a session is the agent's: a person's reads are their own".into()),
-        // Trust in the agent with their own folder: theirs alone to give, with their password; ending it, at any time.
-        "trust-grant" => Gate::Password,
-        "trust-revoke" => Gate::Open,
+        // Leave for their agent to use a secret without asking (ADR-051 and ADR-052 4, amended 2026-11-13): theirs
+        // alone to give, with their password, so that no program running as them gives it quietly; ended at any time.
+        "secret-grant" => Gate::Password,
+        "secret-revoke" => Gate::Open,
+        // The uses that wait for their answer: each person their own (`with_identity` says whose).
+        "secret-waiting" => Gate::Open,
+        // An answer to a waiting use: the person its agent serves (`user`: the waiting use's own word for whom),
+        // and no one else. Not an administrator: their password is no answer for someone else's agent.
+        "secret-approve" | "secret-deny" if user == Some(who.name.as_str()) => Gate::Open,
+        // One refusal for a use that is someone else's and for one that does not wait (answered, or its wait ran
+        // out): told apart, they would say to anyone which numbers wait for other people.
+        "secret-approve" | "secret-deny" => Gate::Refused("no use with that number waits for your answer: it was answered already, its wait ran out, or it is someone else's agent's (`show system secrets waiting` lists yours)".into()),
         // A person's, not everyone's: it goes to the network, as root (the review of pull).
         "fetch-incoming" => Gate::Open,
         "apply-confirmed" => match change {
@@ -162,11 +200,22 @@ pub fn gate(who: &Caller, cmd: &str, change: Option<&Change>, user: Option<&str>
             None => Gate::Refused("no such change".into()),
             Some(c) if c.tier == Tier::Forbidden => Gate::Refused("that change touches what no one may change".into()),
             // A person's own settings are theirs: no password (KNOWN-GAPS 6a — someone else's are not).
+            // But for making a secret of theirs `without-asking`: it outlives the moment, as a grant does, and
+            // no program running as them says it quietly.
+            Some(c) if theirs(&who.name, c) && c.standing => Gate::Password,
             Some(c) if theirs(&who.name, c) => Gate::Open,
             Some(_) => admins_only(),
         },
         // Their own password: the current one first, as passwd asks.
         "password" if user == Some(who.name.as_str()) => Gate::Password,
+        // Declining a waiting proposal (ADR-051, amended): the person whose own folder it wholly is, or
+        // whose agent proposed it (`user`: the ledger's word for whom that agent serves), as their own
+        // apply is — no password; anyone else's, an administrator's, with their password.
+        "decline" => match change {
+            None => Gate::Refused("that is not a proposal: only a waiting proposal is declined".into()),
+            Some(c) if theirs(&who.name, c) || user == Some(who.name.as_str()) => Gate::Open,
+            Some(_) => admins_only(),
+        },
         // A commit at, by the one who approved it (`user`: theirs); anyone else's, an administrator's.
         "cancel-scheduled" if user == Some(who.name.as_str()) => Gate::Open,
         "cancel-scheduled" => admins_only(),
@@ -188,7 +237,7 @@ pub fn theirs(name: &str, c: &Change) -> bool {
 }
 
 /// The account named `name`, as `caller` reads it for its uid.
-pub fn account(name: &str, passwd: &str, group: &str) -> Result<Caller> {
+pub fn account(name: &str, passwd: &str, group: &str, agents: &crate::agent::Limits) -> Result<Caller> {
     let uid = passwd
         .lines()
         .find_map(|l| {
@@ -196,16 +245,11 @@ pub fn account(name: &str, passwd: &str, group: &str) -> Result<Caller> {
             (f.next()? == name).then(|| f.nth(1)?.parse::<u32>().ok()).flatten()
         })
         .with_context(|| format!("no account is named {name:?}"))?;
-    let c = caller(uid, passwd, group)?;
+    let c = caller(uid, passwd, group, agents)?;
     if c.name != name {
         bail!("{name:?} shares its uid with {:?}: not one account", c.name);
     }
     Ok(c)
-}
-
-/// Whether `file` is someone other than `name`'s secrets' rules (`users/<other>/secrets.json`).
-fn others_secret_rules(name: &str, file: &str) -> bool {
-    file.strip_prefix("users/").and_then(|r| r.split_once('/')).is_some_and(|(n, leaf)| leaf == torq_wire::secrets::PERSON_RULES && n != name)
 }
 
 /// Whether `file` is in `name`'s own folder of the configuration.
@@ -224,9 +268,16 @@ pub fn with_identity(args: &[String], cmd: &str, who: &Caller, diff: Option<&str
             if !args.iter().any(|x| x == "--base" || x.starts_with("--base=")) {
                 bail!("a proposal needs --base, the commit it was prepared against");
             }
-            a.extend(["--actor".into(), if who.agent { "agent".into() } else { "user".into() }]);
+            match &who.agent_for {
+                // Which agent: the broker judges its proposal by the person it serves (ADR-051 3).
+                Some(_) => a.extend(["--actor".into(), "agent".into(), "--agent".into(), who.name.clone()]),
+                None => a.extend(["--actor".into(), "user".into()]),
+            }
             a.extend(["--diff".into(), diff.context("a proposal needs its diff, in the request")?.into()]);
         }
+        // A session is its agent account's own: no other agent starts, reports into or cites it.
+        // (Anyone else's is refused by the gate: a session is an agent's.)
+        "session-start" | "session-taint" if who.agent_for.is_some() => a.extend(["--agent".into(), who.name.clone()]),
         "password" => {
             a.extend(["--hash-file".into(), hash.context("a password needs its hash, in the request")?.into()]);
             a.extend(["--approved-by".into(), who.name.clone()]);
@@ -241,7 +292,7 @@ pub fn with_identity(args: &[String], cmd: &str, who: &Caller, diff: Option<&str
             a.extend(["--approved-by".into(), who.name.clone()]);
         }
         "secret-delete" | "secret-show" => a.extend(["--approved-by".into(), who.name.clone()]),
-        "apply" | "revert" | "schedule" | "cancel-scheduled" | "trust-grant" | "trust-revoke" | "confirm" | "reconcile" | "repair" | "remote-clear" | "restore-data" | "ledger-acknowledge" | "snapshot-take" | "snapshot-delete" | "backup-restore" => a.extend(["--approved-by".into(), who.name.clone()]),
+        "apply" | "revert" | "schedule" | "cancel-scheduled" | "decline" | "secret-grant" | "secret-revoke" | "secret-waiting" | "secret-approve" | "secret-deny" | "confirm" | "reconcile" | "repair" | "remote-clear" | "restore-data" | "ledger-acknowledge" | "snapshot-take" | "snapshot-delete" | "backup-restore" => a.extend(["--approved-by".into(), who.name.clone()]),
         _ => {}
     }
     Ok(a)
@@ -316,25 +367,80 @@ pub fn start_time(stat: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    const PASSWD: &str = "root:x:0:0::/root:/bin/sh\nviper:x:1000:100::/home/viper:/bin/zsh\nsam:x:1001:100::/home/sam:/bin/zsh\ntorq-agent:x:990:990::/var/empty:/run/current-system/sw/bin/nologin\nnobody:x:65534:65534::/var/empty:/run/current-system/sw/bin/nologin\nsshd:x:998:998::/var/empty:/run/current-system/sw/bin/nologin\ntorq-secrets:x:989:989::/var/empty:/run/current-system/sw/bin/nologin\n";
+    const PASSWD: &str = "root:x:0:0::/root:/bin/sh\nviper:x:1000:100::/home/viper:/bin/zsh\nsam:x:1001:100::/home/sam:/bin/zsh\ntorq-agent-viper:x:990:990::/var/lib/torq-agent-viper:/run/current-system/sw/bin/nologin\ntorq-agent-sam:x:991:991::/var/lib/torq-agent-sam:/run/current-system/sw/bin/nologin\ntorq-agent-x:x:992:992::/var/empty:/run/current-system/sw/bin/nologin\ntorq-agent-pat:x:1002:100::/home/pat:/bin/zsh\nnobody:x:65534:65534::/var/empty:/run/current-system/sw/bin/nologin\nsshd:x:998:998::/var/empty:/run/current-system/sw/bin/nologin\ntorq-resident-viper:x:980:980::/var/empty:/run/current-system/sw/bin/nologin\ntorq-resident-dave:x:981:981::/var/empty:/run/current-system/sw/bin/nologin\ntorq-resident-pat:x:1003:100::/home/pat2:/bin/zsh\ntorq-resident-sam:x:982:982::/var/empty:/run/current-system/sw/bin/nologin\ntorq-secrets:x:989:989::/var/empty:/run/current-system/sw/bin/nologin\ntorq-model-proxy:x:988:988::/var/empty:/run/current-system/sw/bin/nologin\ntorq-project-viper:x:979:979::/var/empty:/run/current-system/sw/bin/nologin\ntorq-project-pat:x:1004:100::/home/pat3:/bin/zsh\n";
+    /// The broker's map: viper's and sam's agents, and one (`torq-agent-pat`) that names a person's
+    /// account — which is a person, never an agent.
+    fn agents() -> crate::agent::Limits {
+        let agents = [("torq-agent-viper", "viper"), ("torq-agent-sam", "sam"), ("torq-agent-pat", "pat")].iter().map(|(a, p)| (a.to_string(), p.to_string())).collect();
+        crate::agent::Limits { agents, settings: vec![] }
+    }
     const GROUP: &str = "root:x:0:\nwheel:x:1:viper\nusers:x:100:sam\n";
 
     fn who(uid: u32) -> Caller {
-        caller(uid, PASSWD, GROUP).unwrap()
+        caller(uid, PASSWD, GROUP, &agents()).unwrap()
     }
     fn change(tier: Tier, files: &[&str]) -> Change {
-        Change { tier, files: files.iter().map(|f| f.to_string()).collect() }
+        Change { tier, files: files.iter().map(|f| f.to_string()).collect(), standing: false }
     }
 
     #[test]
     fn the_caller_is_the_uid() {
-        assert_eq!(who(1000), Caller { uid: 1000, name: "viper".into(), agent: false, admin: true, person: true });
-        assert_eq!(who(1001), Caller { uid: 1001, name: "sam".into(), agent: false, admin: false, person: true });
+        assert_eq!(who(1000), Caller { uid: 1000, name: "viper".into(), agent_for: None, admin: true, person: true });
+        assert_eq!(who(1001), Caller { uid: 1001, name: "sam".into(), agent_for: None, admin: false, person: true });
         assert!(!who(65534).person && !who(998).person && !who(990).person);
-        assert!(who(990).agent && !who(990).admin);
-        assert!(caller(4242, PASSWD, GROUP).is_err(), "no account");
+        assert!(who(990).agent_for.as_deref() == Some("viper") && !who(990).admin);
+        assert!(caller(4242, PASSWD, GROUP, &agents()).is_err(), "no account");
         // A name that is only a prefix of a wheel member's is not one.
-        assert!(!caller(1, "vipe:x:1:1::/:/bin/sh\n", GROUP).unwrap().admin);
+        assert!(!caller(1, "vipe:x:1:1::/:/bin/sh\n", GROUP, &agents()).unwrap().admin);
+    }
+
+    /// ADR-051 3: an agent is an account the broker's map names, and whose uid is no person's — the
+    /// name alone makes nothing an agent, and each agent is told apart by the person it serves.
+    #[test]
+    fn an_agent_is_the_maps_and_never_a_person() {
+        assert_eq!(who(990).agent_for.as_deref(), Some("viper"));
+        assert_eq!(who(991).agent_for.as_deref(), Some("sam"));
+        // Named like one, not in the map: no agent (and no person: it proposes nothing).
+        assert_eq!(who(992).agent_for, None);
+        assert!(matches!(gate(&who(992), "propose", None, None), Gate::Refused(_)));
+        assert!(matches!(gate(&who(992), "session-start", None, None), Gate::Refused(_)));
+        // In the map, with a person's uid: a person, never an agent.
+        let pat = who(1002);
+        assert!(pat.person && pat.agent_for.is_none(), "{pat:?}");
+        assert!(matches!(gate(&pat, "session-start", None, None), Gate::Refused(_)));
+        let p = with_identity(&["propose".into(), "--base=c".into()], "propose", &pat, Some("/run/d"), None, None).unwrap();
+        assert!(p.contains(&"user".to_string()) && !p.contains(&"--agent".to_string()), "{p:?}");
+        // With no map at all (an older broker.json), nothing is an agent.
+        assert_eq!(caller(990, PASSWD, GROUP, &crate::agent::Limits::default()).unwrap().agent_for, None);
+        // Each agent's identity is its own account, as the kernel says.
+        let s = with_identity(&["session-start".into()], "session-start", &who(991), None, None, None).unwrap();
+        assert_eq!(s, ["session-start", "--agent", "torq-agent-sam"]);
+        assert_eq!(with_identity(&["session-start".into()], "session-start", &who(1000), None, None, None).unwrap(), ["session-start"], "a person names no agent");
+        assert!(matches!(gate(&who(1000), "session-start", None, None), Gate::Refused(_)));
+        assert!(check_args(&["propose".into(), "--agent=torq-agent-viper".into()]).is_err(), "no caller names its agent");
+    }
+
+    /// The old loop's second account for a person, `torq-resident-<person>` (ADR-051 3 amended 2026-11-11;
+    /// removed in phase 2 of ADR-055): an account so named, where one is left on a machine, is no agent and no
+    /// person. It proposes nothing, starts no session and answers nothing; the broker's map never names it.
+    #[test]
+    fn an_account_named_as_the_old_loops_was_is_no_agent() {
+        for uid in [980, 981, 982] {
+            let c = who(uid);
+            assert!(c.agent_for.is_none() && !c.person && !c.admin, "{c:?}");
+            for cmd in ["propose", "session-start", "session-taint", "apply", "revert", "decline", "password", "secret-grant", "fetch-incoming"] {
+                assert!(matches!(gate(&c, cmd, Some(&change(Tier::User, &["users/viper/packages.json"])), Some("viper")), Gate::Refused(_)), "{uid} {cmd}");
+            }
+        }
+        // With a person's uid it is a person, as any account is: never an agent.
+        let pat = who(1003);
+        assert!(pat.person && pat.agent_for.is_none(), "{pat:?}");
+        // What the broker runs with for an agent's request names its own account, and nothing else.
+        let p = with_identity(&["propose".into(), "--base=c".into()], "propose", &who(990), Some("/run/d"), None, None).unwrap();
+        assert_eq!(p, ["propose", "--base=c", "--actor", "agent", "--agent", "torq-agent-viper", "--diff", "/run/d"]);
+        let t = with_identity(&["session-taint".into(), "x".into()], "session-taint", &who(990), None, None, None).unwrap();
+        assert_eq!(t, ["session-taint", "x", "--agent", "torq-agent-viper"]);
+        assert_eq!(account("torq-resident-viper", PASSWD, GROUP, &agents()).unwrap(), who(980));
     }
 
     #[test]
@@ -422,10 +528,24 @@ mod tests {
             assert!(matches!(gate(&who(uid), "secret-use", None, None), Gate::Refused(_)), "{uid}");
             assert!(matches!(gate(&who(uid), "secret-agent", None, None), Gate::Refused(_)), "{uid}");
         }
+        // A model's key is the model proxy's to ask (ADR-059), and it asks nothing else; no one else asks one: not the
+        // secrets daemon, not a person or an administrator, not an agent, not root, not another service.
+        assert_eq!(gate(&who(988), "secret-model-key", None, None), Gate::Open);
+        for cmd in ["log", "status", "secret-use", "secret-agent", "secret-show", "propose", "apply"] {
+            assert!(matches!(gate(&who(988), cmd, None, None), Gate::Refused(_)), "{cmd}");
+        }
+        for uid in [0, 989, 1000, 1001, 990, 991, 998, 65534] {
+            assert!(matches!(gate(&who(uid), "secret-model-key", None, None), Gate::Refused(_)), "{uid}");
+        }
+        // A person who were named as the proxy is still a person, not the proxy.
+        let person = caller(1000, &PASSWD.replace("viper:x:1000", "torq-model-proxy:x:1000").replace("torq-model-proxy:x:988", "proxy:x:988"), GROUP, &agents()).unwrap();
+        assert!(matches!(gate(&person, "secret-model-key", None, None), Gate::Refused(_)));
         let s = with_identity(&["secret-set".into(), "--name=t".into(), "--user=sam".into()], "secret-set", &who(1001), None, None, Some("/run/v")).unwrap();
         assert_eq!(s, ["secret-set", "--name=t", "--user=sam", "--value-file", "/run/v", "--approved-by", "sam"]);
         assert!(with_identity(&["secret-set".into()], "secret-set", &who(1001), None, None, None).is_err(), "a value comes in the request");
         assert!(check_args(&["secret-set".into(), "--value-file=/etc/shadow".into()]).is_err());
+        // The model proxy's question passes, word for word as it sends it (proxy/src/key.rs).
+        assert!(check_args(&["--json", "secret-model-key", "--agent-account", "torq-agent-sam", "--provider", "anthropic"].map(String::from)).is_ok());
     }
 
     #[test]
@@ -471,9 +591,9 @@ mod tests {
     fn the_agent_proposes_and_nothing_more() {
         let a = who(990);
         assert_eq!(gate(&a, "propose", None, None), Gate::Open);
-        let own = change(Tier::User, &["users/torq-agent/packages.json"]);
+        let own = change(Tier::User, &["users/torq-agent-viper/packages.json"]);
         for cmd in ["apply", "revert", "confirm", "reconcile", "repair", "password", "init", "setup", "expire-confirm", "serve"] {
-            assert!(matches!(gate(&a, cmd, Some(&own), Some(AGENT)), Gate::Refused(_)), "{cmd}");
+            assert!(matches!(gate(&a, cmd, Some(&own), Some("torq-agent-viper")), Gate::Refused(_)), "{cmd}");
         }
     }
 
@@ -500,10 +620,36 @@ mod tests {
         assert_eq!(a, ["apply", "3", "--approved-by", "sam"]);
         assert!(with_identity(&["propose".into(), "--reason".into(), "x".into()], "propose", &who(1000), Some("/run/d"), None, None).is_err(), "no base");
         let p = with_identity(&["propose".into(), "--base=c".into(), "--reason".into(), "x".into()], "propose", &who(990), Some("/run/d"), None, None).unwrap();
-        assert_eq!(p, ["propose", "--base=c", "--reason", "x", "--actor", "agent", "--diff", "/run/d"]);
+        assert_eq!(p, ["propose", "--base=c", "--reason", "x", "--actor", "agent", "--agent", "torq-agent-viper", "--diff", "/run/d"]);
         assert!(with_identity(&["propose".into()], "propose", &who(1000), None, None, None).is_err(), "a proposal brings its diff");
     }
 
+
+    /// Decline (ADR-051, amended): the person whose folder a proposal wholly is, or whose agent proposed
+    /// it, without a password; anyone else's an administrator's, with theirs; never an agent, nor a
+    /// service; only a proposal. Who declined is the kernel's answer.
+    #[test]
+    fn who_may_decline() {
+        let sams = change(Tier::User, &["users/sam/packages.json"]);
+        let vipers = change(Tier::User, &["users/viper/packages.json"]);
+        let sys = change(Tier::System, &["nixos/services.json"]);
+        assert_eq!(gate(&who(1001), "decline", Some(&sams), None), Gate::Open, "sam's own folder");
+        assert_eq!(gate(&who(1001), "decline", Some(&sys), Some("sam")), Gate::Open, "sam's agent proposed it");
+        assert!(matches!(gate(&who(1001), "decline", Some(&vipers), None), Gate::Refused(_)), "another's, not an administrator");
+        assert!(matches!(gate(&who(1001), "decline", Some(&vipers), Some("viper")), Gate::Refused(_)), "another's agent's");
+        assert!(matches!(gate(&who(1001), "decline", Some(&sys), None), Gate::Refused(_)));
+        assert_eq!(gate(&who(1000), "decline", Some(&sams), Some("sam")), Gate::Password, "an administrator, with their password");
+        assert_eq!(gate(&who(1000), "decline", Some(&vipers), None), Gate::Open, "viper's own folder");
+        for agent in [990, 991] {
+            for c in [&sams, &vipers, &sys] {
+                assert!(matches!(gate(&who(agent), "decline", Some(c), Some("sam")), Gate::Refused(_)), "an agent declines nothing");
+            }
+        }
+        assert!(matches!(gate(&who(65534), "decline", Some(&sams), None), Gate::Refused(_)), "a service");
+        assert!(matches!(gate(&who(1000), "decline", None, None), Gate::Refused(_)), "not a proposal");
+        let a = with_identity(&["decline".into(), "7".into()], "decline", &who(1001), None, None, None).unwrap();
+        assert_eq!(a, ["decline", "7", "--approved-by", "sam"]);
+    }
     /// The audit of ADR-040 (2026-11-04, its 2): `apply --confirm` holds every other change back
     /// until it is confirmed or expires — an administrator's to do, own folder or not.
     #[test]
@@ -531,11 +677,11 @@ mod tests {
         // Its approver cancels their own without a password (`user`: who approved it, as the ledger says).
         assert_eq!(gate(&who(1001), "cancel-scheduled", None, Some("sam")), Gate::Open);
         assert!(matches!(gate(&who(1001), "cancel-scheduled", None, Some("viper")), Gate::Refused(_)));
-        assert!(matches!(gate(&who(990), "cancel-scheduled", None, Some(AGENT)), Gate::Refused(_)), "the agent cancels nothing");
-        assert_eq!(account("sam", PASSWD, GROUP).unwrap(), who(1001));
-        assert!(account("nobody-here", PASSWD, GROUP).is_err());
-        assert!(account("sam", "sam:x:1000:100::/:/bin/sh\nviper:x:1000:100::/:/bin/sh\n", GROUP).is_ok());
-        assert!(account("viper", "sam:x:1000:100::/:/bin/sh\nviper:x:1000:100::/:/bin/sh\n", GROUP).is_err(), "a uid shared is not one account");
+        assert!(matches!(gate(&who(990), "cancel-scheduled", None, Some("torq-agent-viper")), Gate::Refused(_)), "the agent cancels nothing");
+        assert_eq!(account("sam", PASSWD, GROUP, &agents()).unwrap(), who(1001));
+        assert!(account("nobody-here", PASSWD, GROUP, &agents()).is_err());
+        assert!(account("sam", "sam:x:1000:100::/:/bin/sh\nviper:x:1000:100::/:/bin/sh\n", GROUP, &agents()).is_ok());
+        assert!(account("viper", "sam:x:1000:100::/:/bin/sh\nviper:x:1000:100::/:/bin/sh\n", GROUP, &agents()).is_err(), "a uid shared is not one account");
         for uid in [1000, 1001, 990] {
             assert!(matches!(gate(&who(uid), "run-scheduled", None, None), Gate::Refused(_)), "{uid}");
             assert!(matches!(gate(&who(uid), "resume-scheduled", None, None), Gate::Refused(_)), "{uid}");
@@ -547,10 +693,19 @@ mod tests {
         assert!(check_args(&["schedule".into(), "--commit-at-cancel-cmd".into()]).is_err());
     }
 
-    /// ADR-042 (amended): the agent's sessions are the agent's; trust in it is a person's, given with
-    /// their own password, for their own folder (the approver, as the kernel says), ended without one.
+    /// What checks an agent's proposal is the machine's setting, never the proposer's (ADR-056): an agent that
+    /// could name its own checker would have its proposals found valid by it, and run a command as root.
     #[test]
-    fn sessions_are_the_agents_and_trust_a_persons() {
+    fn no_caller_names_the_checker() {
+        assert!(check_args(&["propose".into(), "--check-cmd=echo '{\"ok\":true,\"warnings\":[]}'".into()]).is_err());
+        assert!(check_args(&["--check-cmd".into(), "true".into(), "propose".into()]).is_err());
+        assert!(check_args(&["propose".into(), "--reason=--check-cmd true".into()]).is_ok(), "a reason that only says so is a reason");
+    }
+
+    /// ADR-042 (amended): the agent's sessions are the agent's. And there is no trust to give it (session
+    /// trust, removed in phase 2 of ADR-055): its commands are no commands of the broker's for anyone.
+    #[test]
+    fn sessions_are_the_agents_and_there_is_no_trust_to_give() {
         let a = who(990);
         for cmd in ["session-start", "session-taint"] {
             assert_eq!(gate(&a, cmd, None, None), Gate::Open, "{cmd}");
@@ -558,24 +713,17 @@ mod tests {
                 assert!(matches!(gate(&who(uid), cmd, None, None), Gate::Refused(_)), "{cmd} {uid}");
             }
         }
-        for cmd in ["trust-grant", "trust-revoke"] {
-            assert!(matches!(gate(&a, cmd, None, None), Gate::Refused(_)), "the agent trusts itself with nothing: {cmd}");
-            assert!(matches!(gate(&who(65534), cmd, None, None), Gate::Refused(_)), "{cmd}");
-        }
-        // Not only an administrator's: any person's, for their own folder, with their password.
-        assert_eq!(gate(&who(1001), "trust-grant", None, None), Gate::Password);
-        assert_eq!(gate(&who(1000), "trust-grant", None, None), Gate::Password);
-        assert_eq!(gate(&who(1001), "trust-revoke", None, None), Gate::Open);
         for uid in [1000, 1001, 990] {
-            assert_eq!(gate(&who(uid), "trust", None, None), Gate::Open);
             assert_eq!(gate(&who(uid), "session", None, None), Gate::Open);
         }
-        // Whose trust it is, is the kernel's answer, never the caller's.
-        let g = with_identity(&["trust-grant".into(), "--minutes=30".into()], "trust-grant", &who(1001), None, None, None).unwrap();
-        assert_eq!(g, ["trust-grant", "--minutes=30", "--approved-by", "sam"]);
-        assert!(check_args(&["trust-grant".into(), "--minutes=30".into(), "--approved-by=viper".into()]).is_err());
-        let r = with_identity(&["trust-revoke".into()], "trust-revoke", &who(1000), None, None, None).unwrap();
-        assert_eq!(r, ["trust-revoke", "--approved-by", "viper"]);
+        assert!(!OBSERVE.contains(&"trust"));
+        for cmd in ["trust-grant", "trust-revoke", "trust"] {
+            assert!(matches!(gate(&a, cmd, None, None), Gate::Refused(_)), "the agent: {cmd}");
+            // A person's is refused at the gate too, an administrator's included: it never reaches the broker.
+            for uid in [1000, 1001] {
+                assert_eq!(gate(&who(uid), cmd, None, None), Gate::Refused(format!("`{cmd}` is not run over the socket (it is the machine's own, as root)")), "{cmd} {uid}");
+            }
+        }
     }
 
     /// The review of pull: a fetch goes to the network, as root — a person's, not everyone's.
@@ -584,6 +732,61 @@ mod tests {
         assert_eq!(gate(&who(1001), "fetch-incoming", None, None), Gate::Open);
         assert!(matches!(gate(&who(990), "fetch-incoming", None, None), Gate::Refused(_)), "the agent");
         assert!(matches!(gate(&who(65534), "fetch-incoming", None, None), Gate::Refused(_)), "nobody");
+    }
+
+    /// The account a person's projects' VMs run as (ADR-062, amended 2026-12-18) is refused everything, what every
+    /// other account may read included: it is held more strictly than an agent. Whatever the broker's map says of it.
+    #[test]
+    fn the_projects_account_asks_the_broker_nothing() {
+        let vm = who(979);
+        assert_eq!((vm.name.as_str(), vm.person, vm.admin, vm.agent_for.as_deref()), ("torq-project-viper", false, false, None));
+        let sys = change(Tier::System, &["nixos/settings.json"]);
+        let own = change(Tier::User, &["users/viper/packages.json"]);
+        let refused = |who: &Caller, cmd: &str, c: Option<&Change>, user: Option<&str>| match gate(who, cmd, c, user) {
+            Gate::Refused(why) => assert!(why.contains("it asks the broker nothing"), "{cmd}: {why}"),
+            other => panic!("{cmd}: {other:?} for a projects' account"),
+        };
+        // What an agent may: proposing, and its sessions.
+        for cmd in ["propose", "session-start", "session-taint"] {
+            refused(&vm, cmd, None, None);
+        }
+        // What a person may, for themselves, for the person it is named for, or as an administrator.
+        for cmd in ["apply", "apply-confirmed", "revert", "schedule", "decline"] {
+            for c in [&sys, &own] {
+                refused(&vm, cmd, Some(c), Some("viper"));
+            }
+        }
+        for cmd in [
+            "secret-set", "secret-show", "secret-delete", "secret-grant", "secret-revoke", "secret-waiting", "secret-approve", "secret-deny", "password", "cancel-scheduled", "fetch-incoming", "confirm",
+            "reconcile", "repair", "remote-key", "remote-clear", "restore-data", "ledger-acknowledge", "snapshot-take", "snapshot-delete", "backup-key", "backup-restore",
+        ] {
+            for user in [None, Some("viper"), Some("torq-project-viper")] {
+                refused(&vm, cmd, None, user);
+            }
+        }
+        // What the secrets daemon and the model proxy alone ask.
+        for cmd in ["secret-use", "secret-agent", "secret-model-key"] {
+            refused(&vm, cmd, None, None);
+        }
+        // And what every other account may read: the ledger, the proposals, which secrets there are.
+        for cmd in OBSERVE {
+            refused(&vm, cmd, None, None);
+        }
+        refused(&vm, "serve", None, None);
+        // A map that named it an agent's account (the configuration's, were it ever wrong) gives it nothing.
+        let mut named = agents();
+        named.agents.insert("torq-project-viper".into(), "viper".into());
+        let as_agent = caller(979, PASSWD, GROUP, &named).unwrap();
+        assert_eq!(as_agent.agent_for.as_deref(), Some("viper"));
+        for cmd in ["propose", "session-start", "log", "secrets"] {
+            refused(&as_agent, cmd, None, None);
+        }
+        // An agent's account is not caught by it (it proposes, and reads), nor is a person, whatever they are called.
+        assert_eq!(gate(&who(990), "propose", None, None), Gate::Open);
+        assert_eq!(gate(&who(990), "log", None, None), Gate::Open);
+        let pat = who(1004);
+        assert!(pat.person && pat.name == "torq-project-pat");
+        assert_eq!(gate(&pat, "propose", None, None), Gate::Open, "a person, by their uid");
     }
 
     /// Its 5: a service's account (nobody, sshd) proposes nothing — every proposal stays in the
@@ -615,5 +818,64 @@ mod tests {
         assert!(with_identity(&["backup-key".into()], "backup-key", &who(1000), None, None, None).is_err(), "a key comes in the request");
         let r = with_identity(&["backup-restore".into(), "--name=home".into(), "--path=/home/sam".into()], "backup-restore", &who(1000), None, None, None).unwrap();
         assert_eq!(r.last().map(String::as_str), Some("viper"));
+    }
+
+    /// ADR-051 and ADR-052 4, amended 2026-11-13: a waiting use of a secret is answered by the person its agent serves (`user`:
+    /// the broker's own record of the use), and by no one else: not the agent's account, not another person,
+    /// not an administrator, not a service. An answer needs no password; who gave it is the kernel's word.
+    #[test]
+    fn a_waiting_use_is_answered_by_its_person_alone() {
+        for cmd in ["secret-approve", "secret-deny"] {
+            assert_eq!(gate(&who(1000), cmd, None, Some("viper")), Gate::Open, "{cmd}: viper's agent asks viper");
+            assert_eq!(gate(&who(1001), cmd, None, Some("sam")), Gate::Open, "{cmd}");
+            // viper's agent account, an account named as the old loop's second one was, sam, a service, the secrets daemon: none of them viper.
+            for uid in [990, 980, 1001, 65534, 989] {
+                assert!(matches!(gate(&who(uid), cmd, None, Some("viper")), Gate::Refused(_)), "{cmd} {uid}");
+            }
+            assert!(matches!(gate(&who(1000), cmd, None, Some("sam")), Gate::Refused(_)), "{cmd}: an administrator is not sam");
+            assert!(matches!(gate(&who(991), cmd, None, Some("sam")), Gate::Refused(_)), "{cmd}: sam's agent is not sam");
+            for uid in [1000, 1001, 990] {
+                assert!(matches!(gate(&who(uid), cmd, None, None), Gate::Refused(_)), "{cmd} {uid}: no such use");
+            }
+            let a = with_identity(&[cmd.to_string(), "7".into()], cmd, &who(1001), None, None, None).unwrap();
+            assert_eq!(a, [cmd, "7", "--approved-by", "sam"]);
+        }
+        assert!(check_args(&["secret-approve".into(), "7".into(), "--approved-by=viper".into()]).is_err());
+    }
+
+    /// ADR-051 and ADR-052 4, amended 2026-11-13: leave for their agent to use a secret unasked is a person's own to give, with
+    /// their password; taken back without one. Never the agent's, nor a service's.
+    #[test]
+    fn a_grant_of_secret_uses_is_a_persons_with_their_password() {
+        for uid in [1000, 1001] {
+            assert_eq!(gate(&who(uid), "secret-grant", None, None), Gate::Password, "{uid}");
+            assert_eq!(gate(&who(uid), "secret-revoke", None, None), Gate::Open, "{uid}");
+            assert_eq!(gate(&who(uid), "secret-waiting", None, None), Gate::Open, "{uid}");
+        }
+        for cmd in ["secret-grant", "secret-revoke", "secret-waiting"] {
+            for uid in [990, 980, 65534, 989] {
+                assert!(matches!(gate(&who(uid), cmd, None, Some("viper")), Gate::Refused(_)), "{cmd} {uid}");
+            }
+            let a = with_identity(&[cmd.to_string()], cmd, &who(1001), None, None, None).unwrap();
+            assert_eq!(a, [cmd, "--approved-by", "sam"], "whose it is, is the kernel's answer");
+        }
+        for uid in [1000, 1001, 990] {
+            assert_eq!(gate(&who(uid), "secret-grants", None, None), Gate::Open, "what is granted is on the record for all: {uid}");
+        }
+    }
+
+    /// `without-asking` outlives the moment, as a grant does: a person's own change that newly says it of a
+    /// secret of theirs asks their password, where any other change of their own rules asks nothing. Never an
+    /// administrator's to make for them.
+    #[test]
+    fn making_a_secret_without_asking_asks_the_persons_password() {
+        let mut c = change(Tier::User, &["users/sam/secrets.json"]);
+        assert_eq!(gate(&who(1001), "apply", Some(&c), None), Gate::Open);
+        c.standing = true;
+        for cmd in ["apply", "schedule"] {
+            assert_eq!(gate(&who(1001), cmd, Some(&c), None), Gate::Password, "{cmd}");
+            assert!(matches!(gate(&who(1000), cmd, Some(&c), None), Gate::Refused(_)), "{cmd}: never an administrator's");
+            assert!(matches!(gate(&who(991), cmd, Some(&c), None), Gate::Refused(_)), "{cmd}: never the agent's");
+        }
     }
 }

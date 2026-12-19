@@ -21,25 +21,14 @@ pub struct Entry {
 /// Ledger text is written by whoever proposed (the agent included) and printed to a terminal:
 /// control characters (escape sequences, carriage returns, newlines), bidi overrides and invisible
 /// characters could make one entry look like another, or hide it. Show them as visible escapes.
-/// (The broker's `printable` does the same; keep the two in step.)
+/// (The broker's `printable` does the same, by the same table.)
 pub fn clean(s: &str) -> String {
     s.chars().map(|c| if hidden(c) { c.escape_unicode().to_string() } else { c.to_string() }).collect()
 }
 
-/// Characters that change what a terminal shows without being plainly visible themselves.
-pub fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{200b}'..='\u{200f}'     // zero-width space/joiners, LRM/RLM
-            | '\u{2028}' | '\u{2029}'   // line/paragraph separators
-            | '\u{202a}'..='\u{202e}'   // bidi embeddings and overrides
-            | '\u{2060}'..='\u{2069}'   // word joiner, invisible operators, bidi isolates
-            | '\u{061c}' | '\u{00ad}' | '\u{feff}'
-            | '\u{fe00}'..='\u{fe0f}'   // variation selectors
-            | '\u{3164}' | '\u{ffa0}' | '\u{2800}' | '\u{115f}' | '\u{1160}' // blank-looking letters
-            | '\u{e0000}'..='\u{e007f}' // tag characters
-        )
-}
+/// Characters that change what a terminal shows without being plainly visible themselves: the one table,
+/// torq-wire's.
+pub use torq_wire::clean::hidden;
 
 /// A one-line summary: cleaned, runs of whitespace collapsed, at most `max` characters — so padding
 /// cannot push text onto what looks like a line of its own.
@@ -165,7 +154,7 @@ pub fn parse_ts(ts: &str) -> Option<i64> {
 /// only the result.
 fn settled(entries: &[Entry], proposal: u64) -> bool {
     entries.iter().any(|e| match e.kind.as_str() {
-        "applied" | "apply_failed" => e.data["proposal"].as_u64() == Some(proposal),
+        "applied" | "apply_failed" | "declined" => e.data["proposal"].as_u64() == Some(proposal),
         "interrupted" => e.data["op"] == "apply" && e.data["target"].as_u64() == Some(proposal),
         _ => false,
     })
@@ -205,13 +194,19 @@ fn rolled_back(entries: &[Entry], seq: u64) -> bool {
     entries.iter().any(|e| e.kind == "rolled_back" && e.data["applied"].as_u64() == Some(seq))
 }
 
-/// The proposals not yet applied or failed: waiting for a person (the agent's among them).
+/// The proposals not yet applied or declined: waiting for a person (the agent's among them). One whose apply
+/// failed waits too: a person may apply it again (ADR-008), or decline it (`failed_once` says so).
 pub fn waiting_proposals(entries: &[Entry]) -> Vec<&Entry> {
     entries
         .iter()
         .filter(|e| e.kind == "proposal")
-        .filter(|p| !entries.iter().any(|e| matches!(e.kind.as_str(), "applied" | "apply_failed") && e.data["proposal"].as_u64() == Some(p.seq)))
+        .filter(|p| !entries.iter().any(|e| matches!(e.kind.as_str(), "applied" | "declined") && e.data["proposal"].as_u64() == Some(p.seq)))
         .collect()
+}
+
+/// Whether proposal `seq`'s apply has failed at least once (it may be applied again).
+pub fn failed_once(entries: &[Entry], seq: u64) -> bool {
+    entries.iter().any(|e| e.kind == "apply_failed" && e.data["proposal"].as_u64() == Some(seq))
 }
 
 /// The latest change that took effect (applied, undone, repaired), in the log's words.
@@ -237,18 +232,21 @@ fn describe(entries: &[Entry], e: &Entry) -> (&'static str, String) {
         "interrupted" => ("⚠", format!("Interrupted: {}", reason_of(entries, e.data["target"].as_u64()).unwrap_or("a change"))),
         "init" => ("·", "TorqOS set up".to_string()),
         "rolled_back" => ("↶", clean(&e.reason)),
-        "repaired" if e.data["restored"] == false => ("✗", "Tried to return the machine to its history".to_string()),
-        "repaired" => ("✓", "Returned the machine to its history".to_string()),
+        "repaired" if e.data["restored"] == false => ("✗", "Repair failed: could not return to the recorded configuration".to_string()),
+        "repaired" => ("✓", "Repaired: running the recorded configuration".to_string()),
         "break_glass" => ("⚠", format!("Root shell opened: {}", clean(&e.reason))),
         "adopted" => ("✓", "This machine adopted the configuration".to_string()),
         "refused" => ("✗", format!("Refused: {}", clean(&e.reason))),
         "apply_refused" => ("✗", format!("Refused: {}", clean(&e.reason))),
+        "declined" => ("✗", clean(&e.reason)),
         "apply_scheduled" | "apply_cancelled" => ("·", clean(&e.reason)),
         "remote_cleared" => ("✓", clean(&e.reason)),
         "data_restored" => ("↺", clean(&e.reason)),
         "snapshot_taken" | "snapshot_deleted" => ("✓", clean(&e.reason)),
         "snapshot_delete_failed" => ("✗", clean(&e.reason)),
         "trust_revoked" | "trust_expired" => ("·", clean(&e.reason)),
+        // A grant an earlier TorqOS gave and this one honours nowhere: said as that, not as a promise that holds.
+        "trust_granted" if from_before(e) => ("·", format!("{} (an earlier TorqOS; it no longer holds: every change your agent proposes waits for you)", clean(&e.reason))),
         "trust_granted" => ("⚠", clean(&e.reason)),
         "ledger_mended" => ("⚠", clean(&e.reason)),
         "disagreement_acknowledged" => ("✓", clean(&e.reason)),
@@ -258,10 +256,21 @@ fn describe(entries: &[Entry], e: &Entry) -> (&'static str, String) {
         "secret_set" | "secret_deleted" => ("✓", clean(&e.reason)),
         "secret_shown" => ("⚠", clean(&e.reason)),
         "secret_set_failed" => ("✗", clean(&e.reason)),
+        // A use of a secret is no change of the configuration: its own mark, and its own word (below).
+        "secret_model_key" | "secret_first_use" | "secret_use_approved" | "secret_use_denied" | "secret_use_refused" | "secret_use_timed_out" => {
+            ("⚿", clean(&e.reason))
+        }
         "proposal" => ("·", format!("Proposed, not applied: {}", e.reason)),
         other if e.reason.is_empty() => ("·", other.to_string()),
         _ => ("·", clean(&e.reason)),
     }
+}
+
+/// Whether a grant on the record (`trust_granted`) is one no broker gives or honours any more: leave for the
+/// agent's proposals to apply without asking, as brokers before phase 2 of ADR-055 ledgered it (`covers:
+/// proposals`, or, older still, no `covers` at all).
+fn from_before(e: &Entry) -> bool {
+    matches!(e.data["covers"].as_str(), None | Some("proposals"))
 }
 
 /// Who asked for a change. The broker writes failure and interruption entries itself, so for those
@@ -292,16 +301,22 @@ pub struct Row {
     pub who: String,
     /// It changed the machine and can be undone (`request system revert`).
     pub undoable: bool,
-    /// Made by a session that read untrusted content.
-    pub tainted: bool,
+    /// Where it came from, if the ledger marks it as one not to be applied unread: an agent proposed it, or the
+    /// one who made it said it was made from untrusted text.
+    pub origin: Option<&'static str>,
     /// What happened, in words.
     pub text: String,
 }
 
+/// How many rows `rows` would make with no limit: the ledger's changes, a settled proposal counted once.
+pub fn count(entries: &[Entry]) -> usize {
+    entries.iter().filter(|e| !(e.kind == "proposal" && settled(entries, e.seq))).count()
+}
+
 /// The last `limit` changes, oldest first, in local time. A proposal that was applied (or failed) is
 /// folded into its result. Who made a change is said whenever it was not the user — the agent, say — and
-/// a change from a session that read untrusted content is marked: the log is where a person audits the
-/// machine.
+/// a change an agent proposed, or one made from untrusted text, is marked: the log is where a person audits
+/// the machine.
 pub fn rows(entries: &[Entry], limit: usize, clock: &Clock) -> Vec<Row> {
     let shown: Vec<&Entry> = entries.iter().filter(|e| !(e.kind == "proposal" && settled(entries, e.seq))).collect();
     let today = (clock.now + clock.offset).div_euclid(86_400);
@@ -317,15 +332,35 @@ pub fn rows(entries: &[Entry], limit: usize, clock: &Clock) -> Vec<Row> {
             };
             let time = local.map(|t| format!("{:02}:{:02}", t.rem_euclid(86_400) / 3600, t.rem_euclid(3600) / 60)).unwrap_or_else(|| "--:--".into());
             let (symbol, text) = describe(entries, e);
-            // Who made it: the person who approved it, else who asked (an agent, the broker on its own).
-            let who = match (&e.approved_by, asked_by(entries, e)) {
+            // Who made it: the person who approved it, else who asked (an agent, the broker on its own, the
+            // model proxy for a key it was given).
+            let mut who = match (&e.approved_by, asked_by(entries, e)) {
                 (Some(p), _) => one_line(p, 16),
                 (None, "user" | "") => String::new(),
                 (None, a) => format!("asked by {}", one_line(a, 16)),
             };
-            Row { day, time, symbol, seq: e.seq, who, undoable: e.kind == "applied" && undone_by(entries, e.seq).is_none() && !rolled_back(entries, e.seq), tainted: e.tainted, text: one_line(&text, usize::MAX) }
+            if e.kind == "secret_model_key" {
+                if let Some(a) = e.data["asked_by"].as_str().filter(|a| !a.is_empty()) {
+                    who = format!("asked by {}", one_line(a, 16));
+                }
+            }
+            Row { day, time, symbol, seq: e.seq, who, undoable: e.kind == "applied" && undone_by(entries, e.seq).is_none() && !rolled_back(entries, e.seq), origin: origin(e, asked_by(entries, e)), text: one_line(&text, usize::MAX) }
         })
         .collect()
+}
+
+/// What the ledger's mark on an entry (`tainted`) means to a person, by who asked for the change: an agent's
+/// proposal always carries it; anyone else's only where they said it was made from untrusted text. A use of a
+/// secret is no proposal at all: it says what it is, whatever its mark.
+fn origin(e: &Entry, asked_by: &str) -> Option<&'static str> {
+    if matches!(e.kind.as_str(), "secret_model_key" | "secret_first_use" | "secret_use_approved" | "secret_use_denied" | "secret_use_refused" | "secret_use_timed_out") {
+        return Some("secret use (not a configuration change)");
+    }
+    match (e.tainted, asked_by) {
+        (false, _) => None,
+        (true, "agent") => Some("proposed by an agent"),
+        (true, _) => Some("made from untrusted text"),
+    }
 }
 
 /// `rows`, as the terminal shows them: grouped by day (docs/CLI-DESIGN.md), one line each.
@@ -342,8 +377,8 @@ pub fn render(entries: &[Entry], limit: usize, ui: &crate::ui::Ui, clock: &Clock
             t.line(format!("  {}", ui.bold(&r.day)));
         }
         let mut who = r.who.clone();
-        if r.tainted {
-            who.push_str(" ⚠ tainted");
+        if let Some(origin) = r.origin {
+            who.push_str(&format!(" ⚠ {origin}"));
         }
         let symbol = match r.symbol {
             "✓" => ui.green(r.symbol),
@@ -380,6 +415,54 @@ mod tests {
         parse(&lines.join("\n")).unwrap()
     }
 
+
+    /// A grant of trust in the agent's proposals, as the broker before phase 2 of ADR-055 ledgered it (its own
+    /// fixture), is history: the row says it no longer holds. A grant of today's kind reads as it is written.
+    #[test]
+    fn a_grant_from_before_is_said_to_hold_no_longer() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../wire/tests/fixtures/before-phase-2.jsonl")).unwrap();
+        let l = parse(&text).unwrap();
+        let old: Vec<&Entry> = l.iter().filter(|e| e.kind == "trust_granted").collect();
+        assert!(!old.is_empty(), "the fixture has grants");
+        for g in old {
+            let (symbol, text) = describe(&l, g);
+            assert_eq!(symbol, "·", "not something to look at now");
+            assert!(text.starts_with("casey lets the agent's proposals in their own folder apply without asking") && text.ends_with("(an earlier TorqOS; it no longer holds: every change your agent proposes waits for you)"), "{text}");
+        }
+        let older = parse(r#"{"seq":2,"ts":"2026-11-10T12:00:00Z","kind":"trust_granted","actor":"user","tier":"user","reason":"casey trusts the agent for 60 minutes","data":{"person":"casey"}}"#).unwrap();
+        assert!(describe(&older, &older[0]).1.contains("it no longer holds"), "before grants said what they cover");
+        let now = parse(r#"{"seq":2,"ts":"2026-11-10T12:00:00Z","kind":"trust_granted","actor":"user","tier":"user","reason":"casey lets the agent use their secret gh without asking, for 10 minutes","data":{"person":"casey","covers":"secret gh"}}"#).unwrap();
+        assert_eq!(describe(&now, &now[0]), ("⚠", "casey lets the agent use their secret gh without asking, for 10 minutes".to_string()));
+    }
+
+    /// The broker's own `declined` (wire/tests/fixtures/declined.jsonl, written by the broker): torqcli reads
+    /// it, the proposal no longer waits, and the history says it was declined.
+    #[test]
+    fn a_declined_entry_as_the_broker_writes_it() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../wire/tests/fixtures/declined.jsonl")).unwrap();
+        let l = parse(&text).unwrap();
+        let d = l.iter().find(|e| e.kind == "declined").expect("a declined entry");
+        assert_eq!((d.approved_by.as_deref(), d.data["proposal"].as_u64()), (Some("casey"), Some(2)));
+        assert!(waiting_proposals(&l).is_empty());
+        assert_eq!(describe(&l, d), ("✗", "Declined proposal #2: install htop for casey".to_string()));
+    }
+    /// A proposal whose apply failed waits again (a person may apply it again, ADR-008, or decline it):
+    /// listed, marked; one applied or declined does not wait.
+    #[test]
+    fn a_failed_apply_waits_again_and_a_declined_one_does_not() {
+        let lines = [
+            r#"{"seq":1,"ts":"2026-11-10T12:00:00Z","kind":"proposal","actor":"agent","tier":"user","reason":"htop","data":{}}"#,
+            r#"{"seq":2,"ts":"2026-11-10T12:01:00Z","kind":"apply_failed","actor":"broker","tier":"user","reason":"x","data":{"proposal":1}}"#,
+            r#"{"seq":3,"ts":"2026-11-10T12:02:00Z","kind":"proposal","actor":"agent","tier":"user","reason":"jq","data":{}}"#,
+            r#"{"seq":4,"ts":"2026-11-10T12:03:00Z","kind":"declined","actor":"user","tier":"user","reason":"no","data":{"proposal":3}}"#,
+            r#"{"seq":5,"ts":"2026-11-10T12:04:00Z","kind":"proposal","actor":"agent","tier":"user","reason":"fd","data":{}}"#,
+        ];
+        let l = parse(&lines.join("\n")).unwrap();
+        let w: Vec<u64> = waiting_proposals(&l).iter().map(|e| e.seq).collect();
+        assert_eq!(w, [1, 5]);
+        assert!(failed_once(&l, 1) && !failed_once(&l, 5));
+    }
+
     #[test]
     fn undo_by_applied_or_proposal_number() {
         let l = ledger();
@@ -409,7 +492,7 @@ mod tests {
     /// Invisible characters, and padding that would wrap onto a fake line of its own.
     #[test]
     fn invisible_text_and_padding_cannot_forge_the_log() {
-        for c in ['\u{200b}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{00ad}', '\u{2028}', '\u{e0041}', '\u{fe0f}'] {
+        for c in ['\u{200b}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{00ad}', '\u{2028}', '\u{e0041}', '\u{fe0f}', '\u{e0100}', '\u{e01ef}'] {
             assert!(hidden(c), "{c:?}");
         }
         assert!(!hidden('é') && !hidden('—') && !hidden('⚠'));
@@ -428,9 +511,27 @@ mod tests {
         assert!(!out.chars().any(|c| c == '\r' || c == '\u{1b}'), "{out:?}");
         // CR and LF are whitespace: collapsed to spaces (one line); ESC is shown, not interpreted.
         assert!(out.contains(r"x \u{1b}[2K#99"), "{out}");
-        assert!(out.contains("#48  asked by agent ⚠ tainted  Proposed"), "who proposed it, and that it was tainted: {out}");
+        assert!(out.contains("#48  asked by agent ⚠ proposed by an agent  Proposed"), "who proposed it, and that an agent did: {out}");
+        let origin_of = |kind: &str, tainted: bool, asked_by: &str| Entry { seq: 1, ts: String::new(), kind: kind.into(), tier: String::new(), actor: asked_by.into(), approved_by: None, tainted, reason: String::new(), data: serde_json::Value::Null };
+        assert_eq!(
+            (origin(&origin_of("applied", false, "agent"), "agent"), origin(&origin_of("applied", true, "user"), "user"), origin(&origin_of("applied", true, ""), "")),
+            (None, Some("made from untrusted text"), Some("made from untrusted text"))
+        );
+        assert_eq!(
+            (origin(&origin_of("secret_first_use", true, "agent"), "agent"), origin(&origin_of("secret_model_key", true, "agent"), "agent")),
+            (Some("secret use (not a configuration change)"), Some("secret use (not a configuration change)"))
+        );
         assert_eq!(clean("a\u{202e}b"), r"a\u{202e}b"); // bidi override
         assert_eq!(clean("plain — text"), "plain — text");
+    }
+
+    /// A use of a secret is no proposal: its own mark, its own word, and who asked for it as the ledger says.
+    #[test]
+    fn a_secret_use_is_marked_and_said_as_a_secret_use() {
+        let text = r#"{"seq":347,"ts":"2026-10-30T12:00:00Z","kind":"secret_model_key","actor":"agent","tainted":true,"tier":"user","reason":"Secret anthropic given to the model proxy for the first time, asked by the model proxy","data":{"asked_by":"torq-model-proxy"}}"#;
+        let l = parse(text).unwrap();
+        let r = rows(&l, 10, &clock());
+        assert_eq!((r[0].symbol, r[0].origin, r[0].who.as_str()), ("⚿", Some("secret use (not a configuration change)"), "asked by torq-model-proxy"), "{:?}", r[0]);
     }
 
     use crate::ui::Ui;

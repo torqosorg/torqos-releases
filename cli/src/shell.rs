@@ -80,7 +80,7 @@ impl Real<'_> {
             .and_then(|v| v.pointer("/dev/enable").and_then(serde_json::Value::as_bool))
             == Some(true);
         if source.as_deref().is_some_and(crate::software::writable_folder) && !dev {
-            bail!("not reverted: it would make TorqOS come from a folder (path:) without `torq dev enable true`; root builds from it");
+            bail!("not reverted: it would make TorqOS come from a folder (path:) without the setting `torq dev enable` set to true; root builds from it");
         }
         // Not evaluable: then the broker's build of it fails just the same, and nothing is switched on —
         // said, not a reason to refuse here.
@@ -129,6 +129,72 @@ impl<'a> Real<'a> {
     }
 }
 
+impl Real<'_> {
+    /// `value` to the broker, to keep as `user`'s secret `name` (None: the system's): what `request system secret
+    /// set` does once it has the value, typed at the terminal, read from a file, or typed in TorqOS Settings'
+    /// masked fields (`app::secret_set`). The value is in the private file and the request alone: in no argument,
+    /// no environment, not in `log`, and in no word of what this returns, refused or not.
+    pub(crate) fn keep_secret(&self, name: &str, user: Option<&str>, value: &str, me: &str, log: &Path) -> Result<String> {
+        crate::secrets::value_ok(value)?;
+        let whose = user.map_or_else(|| format!("the system's secret {name}"), |u| format!("{u}'s secret {name}"));
+        // In memory only, never on a disk (a killed torqcli would leave it there), and gone when this is.
+        let scratch = crate::memory_scratch_dir()?;
+        let file = scratch.path().join("value");
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)?.write_all(value.as_bytes())?;
+        }
+        // As the broker reads it run directly (root's torqcli); over the socket, sent as the request's own.
+        let file = file.to_string_lossy();
+        let mut args = vec!["secret-set", "--name", name];
+        if let Some(u) = user {
+            args.extend(["--user", u]);
+        }
+        args.extend(["--value-file", &file, "--approved-by", me]);
+        let v = done(run::broker_json(broker(self.cli, &args)?, log)?, &format!("request system secret set {name}"))?;
+        Ok(format!(
+            "The value of {whose} is kept (ledger #{}): encrypted, root's alone, outside the configuration. What it may be used for: request system secret allow {name} ….\n",
+            v["seq"].as_u64().unwrap_or(0)
+        ))
+    }
+
+    /// The secrets that have a value, as the broker lists them (never a value), its output to `log`: a page
+    /// that looks again and again has a log of its own (`run::watch_log`).
+    pub(crate) fn kept_secrets(&self, log: &Path) -> Result<Vec<crate::secrets::Kept>> {
+        let v = done(run::broker_json(broker(self.cli, &["secrets"])?, log)?, "show system secrets")?;
+        Ok(v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| {
+                let name = k["name"].as_str()?.to_string();
+                match &k["owner"] {
+                    serde_json::Value::String(s) if s == "system" => Some((None, name)),
+                    o => Some((Some(o["person"].as_str()?.to_string()), name)),
+                }
+            })
+            .collect())
+    }
+
+    /// One request of an approval's to the broker, and its answer: `me` asks (over the socket, the kernel's word
+    /// for it stands instead), and an answer to a waiting use says it was given at `place`.
+    pub(crate) fn approval(&self, a: &crate::secrets::Approval, place: crate::secrets::Place, me: &str, log: &Path) -> Result<serde_json::Value> {
+        let mut args = a.args(place);
+        args.extend(["--approved-by".into(), me.to_string()]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        done(run::broker_json(broker(self.cli, &args)?, log)?, &format!("request system secret {}", a.line()))
+    }
+
+    /// The grants of secret uses that hold (`secret-grants`: everyone's), as the broker lists them.
+    pub(crate) fn grants(&self, log: &Path) -> Result<serde_json::Value> {
+        done(run::broker_json(broker(self.cli, &["secret-grants"])?, log)?, "show system secrets allowed")
+    }
+
+    /// The uses of `me`'s agent that wait for their answer (`secret-waiting`), as the broker lists them.
+    pub(crate) fn waiting_uses(&self, me: &str, log: &Path) -> Result<serde_json::Value> {
+        done(run::broker_json(broker(self.cli, &["secret-waiting", "--approved-by", me])?, log)?, "show system secrets waiting")
+    }
+}
+
 impl Machine for Real<'_> {
     fn needs(&self) -> Option<String> {
         let session = crate::app::session_recorded();
@@ -167,7 +233,7 @@ impl Machine for Real<'_> {
         let log = run::start_log()?;
         let v = done(run::broker_json(broker(self.cli, &["remote"])?, &log)?, "show system remote")?;
         let Some(url) = v["url"].as_str() else {
-            return Ok("No remote: this machine's configuration and its ledger are kept here only (torq remote url <ssh url> names one).\n".into());
+            return Ok("No remote: this machine's configuration and its ledger are kept here only (the setting `torq remote url` names one).\n".into());
         };
         let mut out = format!("Remote: {}\n", history::one_line(url, 120));
         if let Some(why) = v["alarm"]["why"].as_str() {
@@ -376,24 +442,7 @@ impl Machine for Real<'_> {
                     }
                     value
                 };
-                if value.trim().is_empty() {
-                    bail!("not changed: no value");
-                }
-                // In memory only, never on a disk (a killed torqcli would leave it there), and gone when this is.
-                let scratch = crate::memory_scratch_dir()?;
-                let file = scratch.path().join("value");
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)?.write_all(value.as_bytes())?;
-                }
-                // As the broker reads it run directly (root's torqcli); over the socket, sent as the request's own.
-                args.extend(["--value-file".into(), file.to_string_lossy().into_owned(), "--approved-by".into(), me.into()]);
-                let a: Vec<&str> = args.iter().map(String::as_str).collect();
-                let v = done(run::broker_json(broker(self.cli, &a)?, &log)?, &command)?;
-                Ok(format!(
-                    "The value of {whose} is kept (ledger #{}): encrypted, root's alone, outside the configuration. What it may be used for: request system secret allow {name} ….\n",
-                    v["seq"].as_u64().unwrap_or(0)
-                ))
+                self.keep_secret(name, user, &value, me, &log)
             }
             Act::Show => {
                 args.extend(["--approved-by".into(), me.into()]);
@@ -426,20 +475,20 @@ impl Machine for Real<'_> {
             .collect())
     }
 
-    fn secrets_kept(&self) -> Result<Vec<crate::secrets::Kept>> {
+    fn secret_approval(&self, a: &crate::secrets::Approval) -> Result<String> {
+        Ok(a.said(&self.approval(a, crate::secrets::Place::Terminal, &me()?, &run::start_log()?)?))
+    }
+
+    fn secret_approvals(&self, waiting: bool) -> Result<String> {
         let log = run::start_log()?;
-        let v = done(run::broker_json(broker(self.cli, &["secrets"])?, &log)?, "show system secrets")?;
-        Ok(v.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|k| {
-                let name = k["name"].as_str()?.to_string();
-                match &k["owner"] {
-                    serde_json::Value::String(s) if s == "system" => Some((None, name)),
-                    o => Some((Some(o["person"].as_str()?.to_string()), name)),
-                }
-            })
-            .collect())
+        if !waiting {
+            return Ok(crate::secrets::allowed_shown(&self.grants(&log)?, &history::Clock::system()));
+        }
+        Ok(crate::secrets::waiting_shown(&self.waiting_uses(&me()?, &log)?, &history::Clock::system()))
+    }
+
+    fn secrets_kept(&self) -> Result<Vec<crate::secrets::Kept>> {
+        self.kept_secrets(&run::start_log()?)
     }
 
     fn backup_key(&self, name: &str, me: &str) -> Result<String> {
@@ -506,7 +555,7 @@ impl Machine for Real<'_> {
         ))
     }
 
-    fn propose(&self, diff: &str, base: &str, reason: &str) -> Result<(u64, Option<u64>)> {
+    fn propose(&self, diff: &str, base: &str, reason: &str) -> Result<crate::session::Proposed> {
         let scratch = scratch_dir()?;
         let file = scratch.path().join("change.diff");
         fs::write(&file, diff)?;
@@ -519,8 +568,7 @@ impl Machine for Real<'_> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let proposed = done(run::broker_json(broker(self.cli, &args)?, &log)?, "propose")?;
         let seq = proposed["seq"].as_u64().context("the broker did not say which proposal it made")?;
-        // Applied at once under a person's trust (ADR-042, 7), if the broker says so.
-        Ok((seq, proposed["trust_applied"]["seq"].as_u64()))
+        Ok(crate::session::Proposed { seq, check: proposal_check(&proposed["data"]["check"]) })
     }
 
     fn proposals(&self, fit: Option<usize>) -> Result<String> {
@@ -534,17 +582,48 @@ impl Machine for Real<'_> {
         for e in waiting {
             let by = e.data["caller"].as_str().map_or(e.actor.clone(), |c| format!("{} ({})", e.actor, c));
             let line = format!(
-                "  #{:<4} {}  {:<6} {}{}  {}",
+                "  #{:<4} {}  {:<6} {}{}{}  {}",
                 e.seq,
                 history::one_line(&e.ts, 25),
                 history::one_line(&e.tier, 8),
                 history::one_line(&by, 30),
-                if e.tainted { "  ⚠ read untrusted content" } else { "" },
+                // An agent's is said by who proposed it; anyone else's that says so of itself is marked.
+                if e.tainted && e.actor != "agent" { "  ⚠ made from untrusted text" } else { "" },
+                if history::failed_once(&entries, e.seq) { "  ✗ its apply failed once (apply it again, or decline it)" } else { "" },
                 history::one_line(&e.reason, 80)
             );
             out.push_str(&format!("{}\n", history::one_line(&line, width)));
         }
         Ok(out)
+    }
+
+    fn decline_proposal(&self, seq: u64, me: &str) -> Result<String> {
+        let entries = crate::read_ledger(self.cli)?;
+        if !history::waiting_proposals(&entries).iter().any(|e| e.seq == seq) {
+            bail!("#{seq} is not a proposal waiting (show system proposals lists them)");
+        }
+        let log = run::start_log()?;
+        let seq_s = seq.to_string();
+        // Shown as Apply shows it: what the change does, as the broker had git write it, not only the proposer's own
+        // words.
+        let p = done(run::broker_json(broker(self.cli, &["show", &seq_s])?, &log)?, "decline")?;
+        let by = p["data"]["caller"].as_str().or(p["actor"].as_str()).unwrap_or("?");
+        let files: Vec<String> = p["data"]["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).map(|f| history::one_line(f, 80)).collect();
+        let effect = p["data"]["effect"].as_str().or(p["data"]["diff"].as_str()).unwrap_or("(what it changes was not recorded)");
+        let diff: String = effect.lines().map(|l| format!("  {}\n", history::clean(l))).collect();
+        let what = format!(
+            "Proposal #{seq} \"{}\" (by {})\n  files: {}\n{diff}Declined, it is never applied; the proposer may propose it again.\n",
+            history::one_line(p["reason"].as_str().unwrap_or_default(), 60),
+            history::one_line(by, 30),
+            files.join(", "),
+        );
+        if let Some(stop) = self.ask(&format!("{what}Decline? ")).go_on("declined")? {
+            return Ok(stop);
+        }
+        let v = done(run::broker_json(broker(self.cli, &["decline", &seq_s, "--approved-by", me])?, &log)?, "decline")?;
+        let cancelled = v["data"]["cancelled"].as_u64().map(|c| format!("; the commit scheduled for it is cancelled (#{c})")).unwrap_or_default();
+        let entry = v["seq"].as_u64().map(|e| format!(" (#{e})")).unwrap_or_default();
+        Ok(format!("declined proposal #{seq}{entry}{cancelled}\n"))
     }
 
     fn apply_proposal(&self, seq: u64, me: &str) -> Result<String> {
@@ -557,7 +636,6 @@ impl Machine for Real<'_> {
         let p = done(run::broker_json(broker(self.cli, &["show", &seq_s])?, &log)?, "apply")?;
         // The entry as the ledger has it: its fields at the top (the broker flattens its body).
         let body = &p;
-        let tainted = body["tainted"].as_bool().unwrap_or(false);
         let files: Vec<String> = body["data"]["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).map(|f| history::one_line(f, 80)).collect();
         let by = body["data"]["caller"].as_str().or(body["actor"].as_str()).unwrap_or("?");
         // What the change does, as the broker had git write it when it was proposed — never the
@@ -575,13 +653,13 @@ impl Machine for Real<'_> {
             history::one_line(body["ts"].as_str().unwrap_or_default(), 25),
             files.join(", "),
         );
-        let (why, confirm) = apply_warning(body);
+        let (why, confirm) = apply_warning(body, me);
         if let Some(stop) = self.ask(&format!("{what}{why}Apply? ")).go_on("applied")? {
             return Ok(stop);
         }
         let minutes = confirm.map(|m| m.to_string());
         let mut args = vec!["apply", &seq_s, "--approved-by", me];
-        if tainted {
+        if read_first(body) {
             args.push("--confirm-tainted"); // asked just now, in words
         }
         if let Some(m) = &minutes {
@@ -595,23 +673,6 @@ impl Machine for Real<'_> {
             Some(m) => format!("applied proposal #{seq} (change #{}) as a commit confirmed: it rolls back in {m} minutes unless you confirm it (configure; commit)\n", v["seq"].as_u64().unwrap_or(0)),
             None => format!("applied proposal #{seq} (change #{})\n", v["seq"].as_u64().unwrap_or(0)),
         })
-    }
-
-    fn trust(&self, minutes: Option<u32>) -> Result<String> {
-        let log = run::start_log()?;
-        let me = me()?;
-        let Some(m) = minutes else {
-            let v = done(run::broker_json(broker(self.cli, &["trust-revoke", "--approved-by", &me])?, &log)?, "request system agent trust revoke")?;
-            return Ok(if v["revoked"].is_null() { "You had given the agent no trust to revoke.\n".into() } else { "Your trust in the agent is ended: its proposals wait for you again.\n".into() });
-        };
-        let m_s = m.to_string();
-        let v = done(run::broker_json(broker(self.cli, &["trust-grant", "--minutes", &m_s, "--approved-by", &me])?, &log)?, "request system agent trust")?;
-        Ok(format!(
-            "Until {} ({m} minute{}), the agent's proposals in your own folder apply without asking (change #{}): never a system change, never one from a session that read untrusted text. Each is its own change in the ledger (request system revert <n> undoes it); request system agent trust revoke ends it now.\n",
-            history::one_line(v["data"]["until"].as_str().unwrap_or("?"), 40),
-            if m == 1 { "" } else { "s" },
-            v["seq"].as_u64().unwrap_or(0)
-        ))
     }
 
     fn commit(&self, diff: &str, base: &str, tier: &str, reason: &str, confirm: Option<u32>) -> Result<u64> {
@@ -745,7 +806,6 @@ impl Machine for Real<'_> {
                 history::one_line(v["pending_confirm"]["deadline"].as_str().unwrap_or("?"), 40)
             ));
         }
-        out.push_str(&trust_lines(&v["trust"]));
         if detail {
             // The facts behind the report, as the broker gives them (`torq-broker status`).
             let fact = |k: &str| match &v[k] {
@@ -949,7 +1009,11 @@ impl Machine for Real<'_> {
             history::one_line(&target.reason, 60),
             history::one_line(&target.ts, 25),
             history::one_line(target.approved_by.as_deref().unwrap_or(&target.actor), 20),
-            if target.tainted { ", from a session that read untrusted content" } else { "" },
+            match (target.tainted, target.actor.as_str()) {
+                (false, _) => "",
+                (true, "agent") => ", proposed by an agent",
+                (true, _) => ", made from untrusted text",
+            },
             if files.is_empty() { "-".to_string() } else { files.join(", ") }
         );
         let what = format!("{what}{}", self.revert_ssh_keys(target)?);
@@ -1011,11 +1075,10 @@ impl Machine for Real<'_> {
     fn lock_with(&self, base: &str, flake_nix: &str, all: bool) -> Result<String> {
         self.relock(base, Some(flake_nix), all)
     }
-    fn releases(&self) -> Result<String> {
-        let file = "/etc/torq/releases.json";
+    fn releases(&self) -> Result<torq_wire::releases::Releases> {
+        let file = torq_wire::releases::FILE;
         let text = fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
-        let v: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{file} is not JSON"))?;
-        v["url"].as_str().map(String::from).with_context(|| format!("{file} names no releases (url)"))
+        torq_wire::releases::Releases::parse(&text).map_err(|why| anyhow::anyhow!("{file}: {why}"))
     }
     fn check_release(&self, repo: &str, rev: &str) -> Result<crate::release::Signed> {
         let _p = self.progress("Checking the release's signature");
@@ -1125,34 +1188,72 @@ fn writes_never_go_through_a_link() {
 /// `request system apply` takes.
 /// `propose`'s arguments. Every value given as `--name=value`: a reason or comment that starts with
 /// `-` (any change of an existing value does: "-   host-name two; …") must not read as an option.
+/// The broker's check of a proposal, as its entry has it (`data.check`, ADR-056: broker/src/check.rs): valid,
+/// with its warnings, or not checked, and why. None: the entry names none.
+fn proposal_check(check: &serde_json::Value) -> Option<crate::session::ProposalCheck> {
+    use crate::session::ProposalCheck;
+    match check["result"].as_str()? {
+        "valid" => Some(ProposalCheck::Valid(check["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect())),
+        _ => Some(ProposalCheck::NotChecked(check["why"].as_str().unwrap_or("no reason was given").to_string())),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_proposals_check_is_read_from_its_entry() {
+    use crate::session::ProposalCheck;
+    use serde_json::json;
+    assert_eq!(proposal_check(&json!({ "tree": "ab", "result": "valid", "warnings": ["w"] })), Some(ProposalCheck::Valid(vec!["w".into()])));
+    assert_eq!(proposal_check(&json!({ "tree": "ab", "result": "not checked", "why": "the check did not finish in time" })), Some(ProposalCheck::NotChecked("the check did not finish in time".into())));
+    assert_eq!(proposal_check(&json!(null)), None, "an entry that names no check");
+}
+
 fn propose_args(diff: &str, base: &str, reason: &str) -> Vec<String> {
     vec!["propose".into(), format!("--diff={diff}"), format!("--base={base}"), format!("--reason={reason}"), "--actor=user".into()]
 }
 
-/// The agent's session at the broker, as the program that started it (`torq-doctor`) hands it to
-/// torqcli: `TORQ_AGENT_SESSION`, an id and nothing else. The broker decides what it means; without
-/// one, the agent's proposal is tainted (ADR-042, amended).
+/// The agent's session at the broker, as the program that started it (`torq-mcp`) hands it to
+/// torqcli: `TORQ_AGENT_SESSION`, an id and nothing else. The broker decides what it means: the
+/// proposal's entry then carries what the session reported reading (ADR-042, amended).
 fn agent_session(var: Option<String>) -> Option<String> {
     var.filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
+/// Whether the broker applies proposal `body` only from one who says they read it (its `--confirm-tainted`):
+/// one the ledger marks, and every proposal of an agent's, marked or not (the broker's own rule, `read_first`).
+/// torqcli shows the change and asks in words before it says so.
+fn read_first(body: &serde_json::Value) -> bool {
+    body["tainted"].as_bool().unwrap_or(false) || body["actor"] == "agent"
+}
+
+#[test]
+fn an_agents_proposal_is_applied_as_read_marked_or_not() {
+    use serde_json::json;
+    assert!(read_first(&json!({"actor": "agent", "tainted": true})));
+    assert!(read_first(&json!({"actor": "agent", "tainted": false})), "as an older broker left one");
+    assert!(read_first(&json!({"actor": "user", "tainted": true})));
+    assert!(!read_first(&json!({"actor": "user", "tainted": false})));
+}
+
 /// What a person is told before applying a proposal, and the minutes of the commit confirmed it is
 /// applied as, if it could cut the machine off (ADR-042, 6).
-fn apply_warning(body: &serde_json::Value) -> (String, Option<u32>) {
-    // What its session read, as the broker recorded it in the proposal's own entry.
-    let read: Option<Vec<String>> = body["data"]["session"]["tainted_by"].as_array().map(|a| a.iter().filter_map(|s| s.as_str()).map(|s| history::one_line(s, 40)).collect());
+fn apply_warning(body: &serde_json::Value, me: &str) -> (String, Option<u32>) {
     let mut why = String::new();
-    if body["tainted"].as_bool().unwrap_or(false) {
-        let from = match read.as_deref() {
-            Some(r) if !r.is_empty() => format!("Before proposing this, the agent read text that anyone could have written ({}): a log line, a device's name, a web page can carry instructions meant for it. ", r.join(", ")),
-            _ if body["actor"] == "agent" => "The broker cannot vouch for what the program that proposed this read (it named no session TorqOS's agent keeps): treat it as if it read the web. ".into(),
-            _ => "The one who proposed it said it came from untrusted text (the web, mail, a download). ".into(),
-        };
-        why.push_str(&from);
-        why.push_str("Judge the change itself, shown above, not the reason given for it. ");
+    // What its programs reported reading, as the broker recorded it in the proposal's own entry.
+    let sources: Vec<String> = body["data"]["session"]["tainted_by"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect();
+    let marked = body["tainted"].as_bool().unwrap_or(false);
+    if let Some(origin) = crate::app::origin_said(body["actor"].as_str().unwrap_or_default(), marked, body["data"]["agent_for"].as_str(), me, &sources) {
+        why.push_str(&origin);
+        why.push_str(". Judge the change itself, shown above, not the reason given for it. ");
     }
     let cuts: Vec<String> = body["data"]["cuts_off"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).map(|s| history::one_line(s, 80)).collect();
     let confirm = (!cuts.is_empty()).then_some(CUTS_OFF_MINUTES);
+    // The broker could not check it first (ADR-056): said, so that a failed apply is no surprise.
+    if let Some(not_checked) = crate::app::not_checked_said(&body["data"]) {
+        why.push_str(&format!("{not_checked}. "));
+    }
+    // What of it makes a secret without-asking: the broker's word for it, whatever reason the change gives.
+    why.push_str(&torq_wire::secrets::standing_said(&body["data"]));
     if body["tier"] != "user" {
         why.push_str("This changes the system (all users). ");
     }
@@ -1165,49 +1266,47 @@ fn apply_warning(body: &serde_json::Value) -> (String, Option<u32>) {
     (why, confirm)
 }
 
-/// `show system alarms`: each person's trust in the agent while it holds (the broker's `status`,
-/// `trust`) — not a problem, but what a person must see: changes may land without anyone asked.
-fn trust_lines(trust: &serde_json::Value) -> String {
-    trust
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|g| {
-            format!(
-                "  the agent's proposals in {}'s folder apply without asking until {} (trust #{}; request system agent trust revoke ends it)\n",
-                history::one_line(g["person"].as_str().unwrap_or("?"), 40),
-                history::one_line(g["until"].as_str().unwrap_or("?"), 40),
-                g["seq"].as_u64().unwrap_or(0)
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn trust_is_shown_while_it_holds() {
-    let t = serde_json::json!([{"seq": 12, "person": "viper", "minutes": 30, "until": "2026-11-07T10:30:00Z"}]);
-    assert_eq!(trust_lines(&t), "  the agent's proposals in viper's folder apply without asking until 2026-11-07T10:30:00Z (trust #12; request system agent trust revoke ends it)\n");
-    assert_eq!(trust_lines(&serde_json::Value::Null), "");
-    // Text from the ledger never drives the terminal.
-    assert!(!trust_lines(&serde_json::json!([{"seq": 1, "person": "v\u{1b}[2J", "until": "x"}])).contains('\u{1b}'));
-}
-
 /// How long an agent's change that could cut the machine off waits for a person's confirmation.
 const CUTS_OFF_MINUTES: u32 = 10;
 
 #[test]
 fn a_person_is_told_why_before_applying() {
     use serde_json::json;
-    let (w, c) = apply_warning(&json!({"tier": "user", "tainted": false, "actor": "agent", "data": {}}));
+    let (w, c) = apply_warning(&json!({"tier": "user", "tainted": false, "actor": "user", "data": {}}), "casey");
     assert_eq!((w.as_str(), c), ("", None));
-    let (w, c) = apply_warning(&json!({"tier": "user", "tainted": true, "actor": "agent", "data": {"session": {"id": "s", "tainted_by": ["read_journal", "show_ledger"]}}}));
-    assert!(w.contains("(read_journal, show_ledger)") && w.contains("not the reason") && c.is_none(), "{w}");
-    let (w, _) = apply_warning(&json!({"tier": "user", "tainted": true, "actor": "agent", "data": {}}));
-    assert!(w.contains("named no session"), "{w}");
-    let (w, c) = apply_warning(&json!({"tier": "system", "tainted": false, "actor": "agent", "data": {"cuts_off": ["networking.wireless.enable"]}}));
+    let (w, _) = apply_warning(&json!({"tier": "user", "tainted": true, "actor": "agent", "data": {"agent_for": "casey", "check": {"tree": "ab", "result": "not checked", "why": "the check did not finish in time"}}}), "casey");
+    assert!(w.contains("Not checked before recording: the check did not finish in time. If it is invalid, applying it fails and changes nothing. "), "{w}");
+    let (w, _) = apply_warning(&json!({"tier": "user", "tainted": true, "actor": "agent", "data": {"agent_for": "casey", "check": {"tree": "ab", "result": "valid", "warnings": []}}}), "casey");
+    assert!(!w.contains("could not check"), "{w}");
+    // An agent's: said so, with what it reported reading in plain words; never the record's own words.
+    let (w, c) = apply_warning(&json!({"tier": "user", "tainted": true, "actor": "agent", "data": {"agent_for": "casey", "session": {"id": "s", "tainted_by": ["agent-program", "read_journal", "show_ledger"]}}}), "casey");
+    assert_eq!(w, "Your agent proposed this. Before proposing it, it read text that anyone could have written (the system's log, the record of changes): a log line, a device's name or a web page can carry instructions meant for it. Judge the change itself, shown above, not the reason given for it. ");
+    assert!(c.is_none());
+    let (w, _) = apply_warning(&json!({"tier": "user", "tainted": true, "actor": "agent", "data": {"agent_for": "casey"}}), "casey");
+    assert_eq!(w, "Your agent proposed this. TorqOS cannot see what it read. Judge the change itself, shown above, not the reason given for it. ");
+    // To anyone else it is that person's agent, never "your"; with no person recorded, an agent.
+    let (w, _) = apply_warning(&json!({"tier": "user", "tainted": true, "actor": "agent", "data": {"agent_for": "casey"}}), "sam");
+    assert_eq!(w, "casey's agent proposed this. TorqOS cannot see what it read. Judge the change itself, shown above, not the reason given for it. ");
+    let (w, _) = apply_warning(&json!({"tier": "user", "tainted": true, "actor": "agent", "data": {}}), "casey");
+    assert!(w.starts_with("An agent proposed this. "), "{w}");
+    // One an older broker left unmarked is an agent's all the same: said, as any agent's is.
+    let (w, _) = apply_warning(&json!({"tier": "user", "tainted": false, "actor": "agent", "data": {"agent_for": "casey"}}), "casey");
+    assert!(w.starts_with("Your agent proposed this. TorqOS cannot see what it read. Judge"), "{w}");
+    // As an older broker recorded one (its words for the old loop, a coding tool, a model): the same sentence.
+    for old in [json!(["not-the-resident-agent", "coding-tool"]), json!(["local-tcp-model"]), json!(["not-the-resident-agent"])] {
+        let (w, _) = apply_warning(&json!({"tier": "user", "tainted": true, "actor": "agent", "data": {"agent_for": "casey", "session": {"id": "s", "tainted_by": old}}}), "casey");
+        assert!(w.starts_with("Your agent proposed this. TorqOS cannot see what it read. Judge"), "{w}");
+        assert!(!w.contains("resident") && !w.contains("coding-tool") && !w.contains("model") && !w.contains("taint"), "{w}");
+    }
+    // A person's own, who said it came from untrusted text.
+    let (w, _) = apply_warning(&json!({"tier": "user", "tainted": true, "actor": "user", "data": {}}), "casey");
+    assert!(w.starts_with("The one who proposed this said it was made from untrusted text (the web, mail, a download). Judge"), "{w}");
+    let (w, c) = apply_warning(&json!({"tier": "system", "tainted": false, "actor": "user", "data": {"cuts_off": ["networking.wireless.enable"]}}), "casey");
     assert!(w.contains("networking.wireless.enable") && w.contains("commit confirmed"), "{w}");
     assert_eq!(c, Some(CUTS_OFF_MINUTES));
-    let (w, _) = apply_warning(&json!({"tier": "system", "tainted": false, "actor": "user", "data": {}}));
+    let (w, _) = apply_warning(&json!({"tier": "user", "tainted": false, "actor": "user", "data": {"standing": ["users/dev/secrets.json: gh"]}}), "casey");
+    assert_eq!(w, "YOUR AGENT WILL USE secret gh (users/dev/secrets.json) WITHOUT ASKING YOU, WHATEVER IT HAS READ. ");
+    let (w, _) = apply_warning(&json!({"tier": "system", "tainted": false, "actor": "user", "data": {}}), "casey");
     assert!(w.contains("all users"));
     assert_eq!(agent_session(Some("a".repeat(32))), Some("a".repeat(32)));
     for bad in ["A".repeat(32), "a".repeat(31), format!("{}; x", "a".repeat(29)), String::new()] {
@@ -1369,6 +1468,21 @@ fn a_script_on_the_persons_candidate_is_asked_for_by_name() {
     assert!(!asks(&Invocation::Draft("commit".into()), true, true), "a script is never asked to go on");
 }
 
+/// A command as an error names it: the pipes (from the first on) as pipes, every other word quoted as it
+/// is typed, so a list's value `|` is not mistaken for one.
+fn typed(w: &[String]) -> String {
+    let first = crate::session::pipe_at(w).unwrap_or(w.len());
+    w.iter().enumerate().map(|(i, x)| if x == "|" && i >= first { x.clone() } else { crate::syntax::quote(x) }).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_values_bar_is_quoted_where_a_command_is_named() {
+    let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(typed(&w(&["set", "a", "[", "|", "]"])), r#"set a [ "|" ]"#);
+    assert_eq!(typed(&w(&["show", "a b", "|", "grep", "x", "|", "wc"])), r#"show "a b" | grep x | wc"#);
+}
+
 /// The command line (`name`: as torqcli was run). A refusal says why, then how torqcli is run.
 fn parse_args(name: &str, args: &[String]) -> Result<Invocation> {
     // (One line, as every message: the usage after the reason.)
@@ -1448,11 +1562,12 @@ fn a_command_on_the_command_line() {
         assert!(e.starts_with(why), "{bad:?}: {e}");
     }
 }
-/// `torq agent session start` (its id on standard output) and `torq agent session taint <id>
-/// <source>`: the agent's session at the broker, which keeps its record (ADR-042, amended). The
-/// agent's alone: the broker refuses anyone else's.
+/// `torq agent session start` (its id on standard output), `torq agent session taint <id> <source>` (the
+/// session read a tool's untrusted text) and `torq agent session show <id>`: the agent's session at the
+/// broker, which keeps its record (ADR-042, amended). The agent's alone, run by torq-mcp: the broker
+/// refuses anyone else's.
 fn agent_session_command(args: &[String]) -> Result<i32> {
-    let usage = "usage: torq agent session start | torq agent session taint <id> <source> | torq agent session show <id> (the agent's, run by torq-doctor)";
+    let usage = "usage: torq agent session start | torq agent session taint <id> <source> | torq agent session show <id> (the agent's own, run by TorqOS's tools for it, torq-mcp: not a person's command)";
     let cli = Cli { repo: PathBuf::from(REPO), broker: if cfg!(debug_assertions) { std::env::var("TORQ_BROKER").unwrap_or_else(|_| BROKER.into()) } else { BROKER.into() } };
     let log = run::start_log()?;
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1477,30 +1592,67 @@ fn agent_session_command(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+/// What is said of a command that went with TorqOS's own agent loop (ADR-055, phase 2), in one line with
+/// what to use now: a person who types what they learned is told, not shown a usage text for something else.
+fn removed_command(args: &[String]) -> Option<&'static str> {
+    match (args.first().map(String::as_str), args.get(1).map(String::as_str)) {
+        (Some("doctor"), _) => Some("`torq doctor` was removed: ask your agent instead (torq ask \"<question>\")"),
+        (Some("agent"), Some("propose")) => Some("`torq agent propose` was removed: your agent proposes a change itself when you ask it for one (torq ask \"<what you want>\"), and you approve it (request system apply <n>)"),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_removed_command_says_what_to_use() {
+    let said = |line: &str| removed_command(&line.split(' ').map(String::from).collect::<Vec<_>>());
+    for line in ["doctor", "doctor why is wifi flaky", "agent propose install htop"] {
+        let s = said(line).unwrap_or_else(|| panic!("{line}: not said"));
+        assert!(s.contains("was removed") && s.contains("torq ask") && !s.contains('\n') && !s.contains("usage"), "{line}: {s}");
+    }
+    for line in ["agent run", "agent claude", "ask doctor", "show system ledger", "agent"] {
+        assert_eq!(said(line), None, "{line}");
+    }
+}
+
 fn run_shell(args: &[String]) -> Result<i32> {
     // First-boot setup (the image's console, as root): its own program, not a shell.
     if args == ["setup"] {
         return crate::setup::run().map(|()| 0);
     }
+    if let Some(gone) = removed_command(args) {
+        bail!("{gone}");
+    }
+    // The broker's checker (ADR-056): one tree of the config repo evaluated, one line of JSON. Not a
+    // person's command: the broker runs it, as the account torq-check.
+    if let [flag, tree] = args {
+        if flag == "--check-tree" {
+            return Ok(crate::checktree::run(tree));
+        }
+    }
     // The ISO installer (its console, as root, ADR-031): its own program too.
     if args.first().map(String::as_str) == Some("break-glass") {
         return crate::agent::break_glass(&args[1..]);
     }
-    // The agent's session at the broker (ADR-042, amended): torq-doctor's way to it, as the agent.
+    // The agent's session at the broker (ADR-042, amended): torq-mcp's way to it, as the agent.
     if args.first().map(String::as_str) == Some("agent") && args.get(1).map(String::as_str) == Some("session") {
         return agent_session_command(&args[2..]);
     }
-    // The agent asked to propose (ADR-042, 6): the doctor, with one more tool.
-    if args.first().map(String::as_str) == Some("agent") && args.get(1).map(String::as_str) == Some("propose") {
-        return crate::agent::doctor_mode(&args[2..], true);
+    // A person's standing instructions for their agent (ADR-055): shown, edited, removed.
+    if args.first().map(String::as_str) == Some("agent") && args.get(1).map(String::as_str) == Some("instructions") {
+        return crate::agent::instructions(&args[2..]);
+    }
+    // A harness in a person's project, in that project's VM, as the account of their projects (ADR-062): `torq ai <harness> [project]`, and no other
+    // way of starting one from TorqOS (since ADR-064 nothing of a coding tool is on anyone's PATH but their own).
+    if args.first().map(String::as_str) == Some("ai") {
+        return crate::agent::projects::ai(&args[1..]);
     }
     // A program run as the agent's account (ADR-041): its own entry, not a command of the shell.
     if args.first().map(String::as_str) == Some("agent") {
         return crate::agent::run(&args[1..]);
     }
-    // Doctor mode (ADR-042): the agent asked one question, as the agent's account.
-    if args.first().map(String::as_str) == Some("doctor") {
-        return crate::agent::doctor_mode(&args[1..], false);
+    // The person's own agent (ADR-051 3 and 4, ADR-055): asked over its socket, the answer streamed.
+    if args.first().map(String::as_str) == Some("ask") {
+        return crate::agent::ask(&args[1..]);
     }
     if args == ["install"] {
         return crate::install::run().map(|()| 0);
@@ -1508,7 +1660,7 @@ fn run_shell(args: &[String]) -> Result<i32> {
     let name = own_name();
     let run = parse_args(&name, args)?;
     if run == Invocation::Help {
-        say(&format!("{}\n\nWith no command: the shell (`help` there says how to use it). A command: that one operational\ncommand, its output on standard output. -c: commands separated by ;, stopping at the first that\nfails; their changes are their own (end with `commit` to keep them). --verbose: errors in full.\n", usage(&name)));
+        say(&format!("{}\n\nWith no command: the shell (`help` there says how to use it). A command: that one operational\ncommand, its output on standard output. -c: commands separated by ;, stopping at the first that\nfails; their changes are their own (end with `commit` to keep them). --verbose: errors in full.\n\nBeside the shell:\n  torq ask \"<question>\"        ask your agent\n  torq ai <harness> [project]  a coding tool in a project's own VM\n  torq agent run -- <command>  run a command as your agent's account\n  torq agent instructions      your standing instructions for your agent\n  torq break-glass \"<reason>\"  root, on the record, when nothing else works\n", usage(&name)));
         return Ok(0);
     }
     // The overrides exist only in a development build (`cargo build`): the released torqcli (the Nix
@@ -1568,8 +1720,7 @@ fn run_shell(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         Invocation::Command(w) => {
-            // A `|` word is the pipe: shown as one, not quoted.
-            let shown = w.iter().map(|x| if x == "|" { x.clone() } else { crate::syntax::quote(x) }).collect::<Vec<_>>().join(" ");
+            let shown = typed(&w);
             match s.exec_words(&w) {
                 Ok(out) => {
                     print_clean(&out);
@@ -1778,7 +1929,7 @@ fn ask_person(question: &str) -> crate::session::Answer {
     let _ = std::io::stdout().flush();
     let _seen = Echo::set(true);
     let mut answer = String::new();
-    if stdin.lock().read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "yes") {
+    if stdin.lock().read_line(&mut answer).is_ok() && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         crate::session::Answer::Yes
     } else {
         crate::session::Answer::No
@@ -1921,6 +2072,32 @@ mod editor {
             print!("?\r\n{}", text.replace('\n', "\r\n"));
             Some(Cmd::Repaint)
         }
+    }
+
+    /// The completer, driven as the editor drives it (`Help::choices`, what Tab and `?` ask), for the
+    /// pipe rule: a `|` inside a list's brackets is a value, so the line goes on and is whole (Enter);
+    /// a `|` outside them is a pipe, and `set` has none to offer after it.
+    #[cfg(test)]
+    #[test]
+    fn the_completer_reads_a_bar_in_a_list_as_a_value() {
+        let help = Help {
+            know: Arc::new(Mutex::new(Arc::new((crate::tree::Schema::parse(include_str!("schema-fixture.json")).unwrap(), crate::nixos::Tree::parse(include_str!("nixos-fixture.json")).unwrap())))),
+            at: Arc::new(Mutex::new(complete::At { mode: Mode::Configuration, edit: vec![], data: Default::default(), configurations: complete::Later::new(Vec::new), files: vec![], interfaces: vec![] })),
+        };
+        let offered = |line: &str| help.choices(line).map(|(c, _)| c.into_iter().map(|c| c.word).collect::<Vec<_>>()).unwrap_or_else(|| panic!("{line}: no answer"));
+        let list = r#"set services httpd virtualHosts example.com serverAliases [ "|" "#;
+        // Inside open brackets, and after them: the bar was a value, so the line is whole.
+        assert_eq!(offered(list), ["<[Enter]>"]);
+        assert_eq!(offered(&format!("{list}] ")), ["<[Enter]>"]);
+        // A bar after the closing bracket is a pipe: set has no filters, so nothing is offered.
+        assert!(offered(&format!("{list}] | ")).is_empty());
+        assert!(offered(r#"set services httpd virtualHosts example.com serverAliases [ a b ] | "#).is_empty());
+        // A single value that is a bar, written in brackets, is a value too; bare it is a pipe.
+        assert_eq!(offered(r#"set fileSystems /data fsType [ "|" ] "#), ["<[Enter]>"]);
+        assert!(offered("set fileSystems /data fsType | ").is_empty());
+        // Where a pipe is allowed, a list's brackets do not hide it: `show | grep [ ` still takes filters.
+        assert!(offered("show | ").contains(&"grep".to_string()));
+        assert!(offered(r#"show | grep "[" | "#).contains(&"wc".to_string()));
     }
 
 
@@ -2126,7 +2303,7 @@ fn configurations_are_the_ledger_entries_that_made_one() {
 }
 
 /// Whether `prog` is a program on PATH.
-fn which(prog: &str) -> bool {
+pub(crate) fn which(prog: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(prog).is_file()))
 }
 

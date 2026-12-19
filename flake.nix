@@ -2,10 +2,17 @@
   description = "TorqOS — a thin, CLI-only OS built on NixOS, whose configuration is the device";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-    # COSMIC alone, newer than the release's (ADR-045, amended): the desktop's packages, its NixOS modules
-    # and Mesa come from here; the rest of the system from `nixpkgs`.
-    nixpkgs-cosmic.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # TorqOS follows nixpkgs' unstable branch (owner, 2026-12-12): one nixpkgs for the whole system,
+    # COSMIC included (ADR-045, amended again).
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Each project's micro-VM (ADR-062 2): microvm.nix's guest module only (its kernel, initrd and store
+    # overlay); TorqOS starts the VMs itself (agent/src/project). Its nixpkgs is TorqOS's; its `spectrum` (a
+    # graphics build TorqOS does not use) follows nothing.
+    microvm = {
+      url = "github:microvm-nix/microvm.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.spectrum.follows = "";
+    };
     # TODO(M4): lanzaboote for owner-key Secure Boot + measured boot.
     # lanzaboote = {
     #   url = "github:nix-community/lanzaboote";
@@ -13,7 +20,7 @@
     # };
   };
 
-  outputs = { self, nixpkgs, nixpkgs-cosmic, ... }:
+  outputs = { self, nixpkgs, microvm, ... }:
     let
       lib = nixpkgs.lib;
       linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
@@ -40,10 +47,13 @@
       packages = lib.recursiveUpdate (forSystems allSystems (pkgs: {
         torq-broker = pkgs.callPackage ./broker/package.nix { };
         torq = pkgs.callPackage ./cli/package.nix { };
-        # The agent (ADR-042): doctor mode, run as torq-agent.
+        # The agent's programs (ADR-051, ADR-055), run as a person's agent account (torq-agent-<person>): the
+        # agent's service, the bridge to the person's engine; and torq-mcp, TorqOS's tools for it.
         torq-agent = pkgs.callPackage ./agent/package.nix { };
         # The secrets daemon (ADR-052): a secret used, never read.
         torq-secrets = pkgs.callPackage ./secrets/package.nix { };
+        # The model proxy (ADR-057): every request an agent makes of its model, recorded; the sites it may reach.
+        torq-model-proxy = pkgs.callPackage ./proxy/package.nix { };
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.torq-broker;
       })) (forSystems linuxSystems (pkgs: {
         # The TorqOS image (docs/INSTALL.md): a disk to download and boot; first-boot setup on its
@@ -51,8 +61,8 @@
         # takes. `nix build .#image`: a qcow2, compressed (a download a third the size or less; UTM,
         # QEMU and Proxmox run it as it is). `nix build .#image-vmdk`: the same disk for VMware ESXi
         # (a sparse VMDK, which `vmkfstools -i` makes the host's own disk).
-        # TorqOS Settings (ADR-045 2): from the nixpkgs the desktop's COSMIC comes from.
-        torq-settings = nixpkgs-cosmic.legacyPackages.${pkgs.stdenv.hostPlatform.system}.callPackage ./settings/package.nix { };
+        # TorqOS Settings (ADR-045 2): built against the same COSMIC as the desktop (pkgs).
+        torq-settings = pkgs.callPackage ./settings/package.nix { };
         image = imageAs pkgs "qcow2" "-c -O qcow2";
         image-vmdk = imageAs pkgs "vmdk" "-O vmdk -o adapter_type=lsilogic";
         # The ISO installer (ADR-031): `nix build .#iso`, for a USB stick or disc; it installs the image
@@ -66,13 +76,17 @@
         imports = [
           ./modules
         ];
-        torq.desktop.cosmicNixpkgs = nixpkgs-cosmic;
+        torq.agent.microvmModule = microvm.nixosModules.microvm;
+        # The project VMs' guest (modules/agent-guest.nix): nixpkgs' own evaluator, from this flake's nixpkgs, so the
+        # guest is the host's and nothing here reaches nixpkgs' tree by `pkgs.path` (ADR-039, the `free` check).
+        torq.agent.nixosSystem = lib.mkDefault nixpkgs.lib.nixosSystem;
         torq.desktop.settingsPackage = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.torq-settings;
         torq.broker.package =
           lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.torq-broker;
         torq.cli.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.torq;
-        torq.agent.doctor.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.torq-agent;
+        torq.agent.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.torq-agent;
         torq.secrets.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.torq-secrets;
+        torq.modelProxy.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.torq-model-proxy;
       };
 
       # Helper used by per-machine config repos (see templates/config).
@@ -136,12 +150,6 @@
       # ── Tests ────────────────────────────────────────────────────────────────
       checks = forSystems linuxSystems (pkgs: {
         broker = self.packages.${pkgs.stdenv.hostPlatform.system}.torq-broker;
-        # The COSMIC modules TorqOS carries are nixpkgs-cosmic's, unchanged (ADR-045, amended).
-        cosmic-modules = pkgs.runCommand "torq-cosmic-modules" { } ''
-          cmp ${./modules/cosmic/cosmic.nix} ${nixpkgs-cosmic}/nixos/modules/services/desktop-managers/cosmic.nix
-          cmp ${./modules/cosmic/cosmic-greeter.nix} ${nixpkgs-cosmic}/nixos/modules/services/display-managers/cosmic-greeter.nix
-          touch $out
-        '';
         # A desktop compiles COSMIC itself only where its owner turned that on (ADR-054): off, cosmic-comp is the
         # very derivation NixOS's cache has; a custom feature without the gate does not evaluate; with both, the
         # compositor is TorqOS's patched one.
@@ -149,7 +157,7 @@
           system = pkgs.stdenv.hostPlatform.system;
           # A whole system (the dev VM's), so the only assertion that can fail is the one under test.
           desktop = settings: self.lib.mkSystem { inherit system; modules = [ ./hosts/dev-vm { torq.desktop = { enable = true; } // settings; } ]; };
-          upstream = nixpkgs-cosmic.legacyPackages.${system}.cosmic-comp.drvPath;
+          upstream = pkgs.cosmic-comp.drvPath;
           drv = settings: (desktop settings).pkgs.cosmic-comp.drvPath;
           evaluates = settings: (builtins.tryEval (desktop settings).config.system.build.toplevel.drvPath).success;
         in
@@ -159,6 +167,16 @@
           assert evaluates { customCompile = true; touchpadGestures = true; };
           assert !(evaluates { touchpadGestures = true; });
           pkgs.runCommand "torq-cosmic-prebuilt" { } "touch $out";
+        # The boot menu is where an earlier configuration is chosen when the machine does not start: a timeout of 0
+        # hides it, from any route (a .nix file included), and 1 or none does not (modules/base.nix, KNOWN-GAPS 6n).
+        boot-menu = let
+          system = pkgs.stdenv.hostPlatform.system;
+          evaluates = timeout: (builtins.tryEval (self.lib.mkSystem { inherit system; modules = [ ./hosts/dev-vm { boot.loader.timeout = timeout; } ]; }).config.system.build.toplevel.drvPath).success;
+        in
+          assert evaluates 1;
+          assert evaluates null;
+          assert !(evaluates 0);
+          pkgs.runCommand "torq-boot-menu" { } "touch $out";
         # torq-wire's own tests (ADR-044): the bytes on the socket, pinned. The ledger's fixtures are the broker's tests.
         wire = pkgs.rustPlatform.buildRustPackage {
           pname = "torq-wire";
@@ -173,8 +191,24 @@
         commit-at = import ./tests/commit-at.nix { inherit pkgs self; };
         agent = import ./tests/agent.nix { inherit pkgs self; };
         agent-run = import ./tests/agent-run.nix { inherit pkgs self; };
-        doctor = import ./tests/doctor.nix { inherit pkgs self; };
+        agents-per-person = import ./tests/agents-per-person.nix { inherit pkgs self; };
+        agent-assertions = import ./tests/agent-assertions.nix { inherit pkgs self; };
+        # "No delegation" in the units as built, a package's unit files included: small builds, no VM.
+        agent-units = import ./tests/agent-units.nix { inherit pkgs self; };
         agent-proposals = import ./tests/agent-proposals.nix { inherit pkgs self; };
+        # An agent's proposal checked by the broker's checker, with a real evaluation in the VM, offline (ADR-056).
+        agent-check = import ./tests/agent-check.nix { inherit pkgs self; };
+        # TorqOS's own agent (ADR-064) against a stand-in model behind the real model proxy: its sandbox, the
+        # person's yes for their files, its proposals waiting for them.
+        agent-service = import ./tests/agent-service.nix { inherit pkgs self; };
+        # What an agent keeps, bounded (ADR-060): its home a btrfs subvolume with its limit, how long a conversation is kept.
+        agent-home = import ./tests/agent-home.nix { inherit pkgs self; };
+        # A project's micro-VM (ADR-062 2): the guest, started by torq-project-vm from a build, its folder at its own path.
+        agent-guest = import ./tests/agent-guest.nix { inherit pkgs self; };
+        # A project's VM on the host (ADR-062 2): its unit, root's part, what the VM's programs see; the hypervisor stands in.
+        agent-projects = import ./tests/agent-projects.nix { inherit pkgs self; };
+        # torq-mcp and Claude Code as a tool (ADR-051 5 and 7): a stand-in client; its proposal waits for the person.
+        agent-mcp = import ./tests/agent-mcp.nix { inherit pkgs self; };
         remote = import ./tests/remote.nix { inherit pkgs self; };
         adopt = import ./tests/adopt.nix { inherit pkgs self; };
         strict = import ./tests/strict.nix { inherit pkgs self; };
@@ -183,12 +217,24 @@
         backup = import ./tests/backup.nix { inherit pkgs self; };
         # How a machine starts: a real EFI partition and its boot menu (ADR-033).
         boot = import ./tests/boot.nix { inherit pkgs self; };
+        # Nix's own caches damaged by a power cut: the broker removes them and builds again, also across a cut (KNOWN-GAPS 6t).
+        nix-cache = import ./tests/nix-cache.nix { inherit pkgs self; };
         tree = import ./tests/tree.nix { inherit pkgs self; };
         accounts = import ./tests/accounts.nix { inherit pkgs self; };
         ssh = import ./tests/ssh.nix { inherit pkgs self; };
         desktop = import ./tests/desktop.nix { inherit pkgs self; };
+        # The person's agent on the desktop: its applet in the default panel, its window, its client (ADR-051 4).
+        desktop-agent = import ./tests/desktop-agent.nix { inherit pkgs self; };
+        # A person who already has their own shortcuts and panel still gets TorqOS's defaults, once (cli/src/cosmic_defaults.rs).
+        desktop-defaults = import ./tests/desktop-defaults.nix { inherit pkgs self; };
         tunnels = import ./tests/tunnels.nix { inherit pkgs self; };
         secrets = import ./tests/secrets.nix { inherit pkgs self; };
+        # The model proxy and the agents' closed network (ADR-057): what an agent's account can reach, and the record.
+        model-proxy = import ./tests/model-proxy.nix { inherit pkgs self; };
+        # A model's API key as a TorqOS secret, added by the model proxy (ADR-059).
+        model-key = import ./tests/model-key.nix { inherit pkgs self; };
+        # A local model for the agents (ADR-061): llama.cpp as torq-llm, no network, reached only through the proxy.
+        local-model = import ./tests/local-model.nix { inherit pkgs self; };
         image = import ./tests/image.nix { inherit pkgs self; };
         # Nothing nixpkgs marks unfree in what TorqOS distributes (ADR-039), for every platform it
         # releases (evaluation only, so x86_64's CI checks aarch64's too). nixpkgs refuses to
@@ -235,13 +281,13 @@
             # No second nixpkgs in TorqOS's own Nix (modules, hosts, its three packages): one imported
             # has settings of its own, out of the check above. So nixpkgs' tree is not reached at all
             # (`pkgs.path`, `<nixpkgs>`, NixOS's modules' parent), however it is spelled. And no
-            # licence set but TorqOS's own packages': a package relabelled free passes nixpkgs' check.
-            src="${./modules} ${./hosts} ${./broker/package.nix} ${./cli/package.nix} ${./agent/package.nix}"
+            # licence set but TorqOS's own packages' (and opencode's, MIT as upstream says, ADR-058): a package relabelled free passes nixpkgs' check.
+            src="${./modules} ${./hosts} ${./broker/package.nix} ${./cli/package.nix} ${./agent/package.nix} ${./proxy/package.nix} ${./opencode} ${./local-model}"
             if grep -rnE 'pkgs\.path|<nixpkgs>|import[[:space:]]*\(?[[:space:]]*(inputs\.)?nixpkgs([[:space:]]|\))|modulesPath[[:space:]]*\+[[:space:]]*"/\.\.|NIXPKGS_ALLOW' $src; then
               echo "nixpkgs' tree is reached above: a nixpkgs of its own would be out of the check (ADR-039)."
               exit 1
             fi
-            if grep -rnE '(^|[^.[:alnum:]])license[[:space:]]*=' $src | grep -vE 'package\.nix:[0-9]+:[[:space:]]*license = lib\.licenses\.asl20;$'; then
+            if grep -rnE '(^|[^.[:alnum:]])license[[:space:]]*=' $src | grep -vE 'package\.nix:[0-9]+:[[:space:]]*license = lib\.licenses\.asl20;$' | grep -vE -- '-opencode/package\.nix:[0-9]+:[[:space:]]*license = lib\.licenses\.mit;$'; then
               echo "A licence is set above: a package relabelled is out of nixpkgs' check (ADR-039)."
               exit 1
             fi
@@ -263,7 +309,10 @@
         # make a change fit without saying why in docs/DECISIONS.md. x86_64's only: nothing builds aarch64 (ADR-030).
         size =
           let
-            budget = 1280;
+            # 1280 → 1300 on 2026-12-12 (ADR-032, amended): nixpkgs' own source tree, which every image
+            # carries (ADR-039), grew 12 MB between the 26.05 and unstable revisions, and Python 10 MB
+            # (3.13 → 3.14). Nothing TorqOS added; the next lowering follows from what it sheds.
+            budget = 1300;
             top = self.nixosConfigurations.image-x86_64-linux.config.system.build.toplevel;
             info = pkgs.closureInfo { rootPaths = [ top ]; };
           in
@@ -285,7 +334,7 @@
           # The broker links PAM (ADR-040: a system change's password, checked as root).
           buildInputs = [ pkgs.pam ];
         } // self.packages.${pkgs.stdenv.hostPlatform.system}.torq.filterEnv
-          // self.packages.${pkgs.stdenv.hostPlatform.system}.torq-agent.doctorEnv);
+          // self.packages.${pkgs.stdenv.hostPlatform.system}.torq-agent.toolsEnv);
       });
     };
 }

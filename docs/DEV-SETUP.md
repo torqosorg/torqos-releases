@@ -1,10 +1,9 @@
 # Development setup
 
-TorqOS is developed on **the owner's laptop** (hostname `torqlaptop`, user `cwdavis`, the repository
-at `~/torq`), which runs TorqOS itself. It is shared and throttled for heavy work: one job at a
-time, niced, and no fat LTO. Full `nix flake check` runs and the VM tests go to a second machine,
-**the check host**: an x86_64 VM on a VMware ESXi server (ADR-030) with nested virtualisation, so
-there is a `/dev/kvm`. **aarch64 is not built or tested anywhere** (ADR-030, amended): the flake still
+TorqOS is developed on **the check host**, rogertorq since 2026-12-17 (user `cwdavis`, the repository at `~/torqos`; peterTorq before it), an
+x86_64 VM on a VMware ESXi server (ADR-030) with nested virtualisation, so there is a `/dev/kvm`; it runs
+TorqOS itself. Development, full `nix flake check` runs and the VM tests all happen there. The owner's
+laptop (`torqlaptop`) runs the desktop and is only for trying TorqOS out: nothing is developed on it. **aarch64 is not built or tested anywhere** (ADR-030, amended): the flake still
 evaluates for it, CI's release builds x86_64 only, and there is no arm64 machine to develop on. (The
 earlier aarch64 UTM VM on an M4 Mac is retired; its instructions are in git history.)
 
@@ -117,7 +116,7 @@ a `switch` restarts sshd, and a dropped connection would otherwise kill the run.
 cd ~/torq
 nix develop --command bash -c 'cd broker && cargo test'   # the broker's unit tests
 nix develop --command bash -c 'cd cli    && cargo test'   # torqcli's
-nix develop --command bash -c 'cd agent  && cargo test'   # the agent's doctor mode (a scripted model)
+nix develop --command bash -c 'cd agent  && cargo test'   # the agent's service (a stand-in engine) and torq-mcp
 nix develop --command bash -c 'cd wire   && cargo test'   # torq-wire, the words the three share (ADR-044)
 nix flake check                                           # evaluation, tree checks, VM tests
 nix build .#checks.x86_64-linux.trust-loop                # one VM test
@@ -208,23 +207,23 @@ nix build .#nixosConfigurations.dev-vm-x86_64.config.system.build.vm
 
 Fast here, now that KVM is available.
 
-## A local model (doctor mode, ADR-042)
+## The agent (ADR-064)
 
-Off by default. On a machine, the owner turns it on in the tree, naming a model file (GGUF) by its
-URL and hash — Nix fetches it when the change is built; nothing is downloaded otherwise:
+Off by default: a machine has an agent once a model's service is chosen. TorqOS is the agent (a small Rust
+harness in `agent/src/service/`); it asks the model through the model proxy with the person's API key, kept as a
+TorqOS secret:
 
 ```
 configure
-set torq agent doctor enable true
-set torq agent model url https://…/model.gguf
-set torq agent model hash sha256-…
+set torq agent provider anthropic          # or openai, openrouter, custom (+ torq agent endpoint), local
+set torq agent model claude-sonnet-5-5
 commit
-torq doctor "why is my wifi flaky?"
+request system secret set anthropic user <you>
+request system secret allow anthropic model anthropic user <you>
+torq ask "why is my wifi flaky?"
 ```
 
-llama-server then runs on `/run/llama-cpp/llama.sock`; the model must fit in memory. No real model has been tried with doctor mode yet;
-the tests use a scripted one. The journal is off unless `set torq agent doctor journal true` (then every program run as
-the agent reads it). A remote endpoint instead: `set torq agent doctor endpoint https://…/v1` —
-what the tools return, the configuration included, then leaves the machine — its key in a
-file outside the repo (`torq.agent.doctor.apiKeyFile`). The doctor's unit tests need no model:
-`nix develop --command bash -c 'cd agent && cargo test'`.
+Coding tools (Claude Code, opencode) are not the agent: on a dev machine they are the developer's own (dev mode
+installs Claude Code for the owner, as themselves), and for isolated AI work there are projects (ADR-062). The
+journal is off for the agents unless `set torq agent journal true`. The agent crate's unit tests need no model: a
+scripted stand-in HTTP server plays the proxy (`nix develop --command bash -c 'cd agent && cargo test'`).

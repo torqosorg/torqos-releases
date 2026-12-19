@@ -18,7 +18,7 @@
   <a href="https://github.com/torqosorg/torqos/actions/workflows/test.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/torqosorg/torqos/test.yml?branch=main&label=tests&labelColor=101216"></a>
   <a href="LICENSE"><img alt="Licence: Apache 2.0" src="https://img.shields.io/badge/licence-Apache%202.0-5B6270?labelColor=101216"></a>
   <img alt="Platform: x86_64" src="https://img.shields.io/badge/platform-x86__64-8A93A3?labelColor=101216">
-  <img alt="Built on NixOS 26.05" src="https://img.shields.io/badge/built%20on-NixOS%2026.05-7EE2A8?labelColor=101216">
+  <img alt="Built on NixOS unstable" src="https://img.shields.io/badge/built%20on-NixOS%20unstable-7EE2A8?labelColor=101216">
 </p>
 
 <p align="center">
@@ -63,8 +63,8 @@ It has **one base and two faces**:
       <h4>🤖&nbsp; The machine an AI can drive</h4>
       The same base with an optional desktop (COSMIC) on it, where an agent <i>proposes</i>, a
       person approves, and anything it did can be undone. The agent never gets root and never
-      bypasses the broker. <b>Experimental:</b> the desktop is on the main branch and not yet in a
-      release; the agent exists, but no model ships with it. See
+      bypasses the broker. <b>Experimental:</b> the desktop is only in the <code>v0.4.0-rc1</code>
+      pre-release and on the main branch; the agent exists on main (not released), but no model ships with it. See
       <a href="#project-status">Project status</a> and the <a href="docs/ROADMAP.md">roadmap</a>.
     </td>
   </tr>
@@ -73,8 +73,8 @@ It has **one base and two faces**:
 > [!NOTE]
 > **Status:** early releases. The latest is `v0.3.2` (2026-11-09). The configuration layer is
 > complete, and its owner has used it daily since 2026-10-30; no one outside the project has
-> tested it yet. A `0.4.0` release candidate (the desktop, and secrets for the agent) is in
-> preparation and is not released. See [Project status](#project-status).
+> tested it yet. A `0.4.0` release candidate, `v0.4.0-rc1` (the desktop, and secrets for the
+> agent), is published as a pre-release. See [Project status](#project-status).
 
 ## Contents
 
@@ -131,7 +131,7 @@ the change, and rolls it back by itself in five minutes unless the second `commi
 | Command | What it does |
 |---|---|
 | `show configuration` | The whole active configuration (`\| display set` prints it as `set` lines) |
-| `show system ledger` | Every recorded change, newest first, with its number (`#85`) |
+| `show system ledger` | Every recorded change, oldest first, with its number (`#85`) |
 | `rollback 1` | Load the previous configuration into the candidate, to review and commit |
 | `request system revert #85` | Undo one recorded change |
 | `request system update` | Move the machine to the newest signed TorqOS release |
@@ -281,12 +281,17 @@ maintainers rather than in a public issue.
 | **M2** — install: images, first-boot setup, signed releases, the ISO installer, a thin base | ✅ | Done; released as `v0.2.0` |
 | **M3** — trust: identity from the kernel, the agent's account, the config repo's remote (off by default), strict mode, data snapshots | ✅ | Done; in `v0.3.x` |
 | **M3.5** — the install on real hardware | 🟧 | Partly: an offline first build, network-first setup, and TorqOS installed on the owner's laptop. Not built: the console UI, an answers file for unattended installs, recipes (shared configuration repositories), the installer's other ways (beside another system, a partition) |
-| **M4** — the desktop as a configuration, applications, data | 🟧 | Largely built, on the main branch and not released: COSMIC, TorqOS Settings, a panel applet, SSH tunnels, approval as a dialog. It has run on one physical machine, the owner's laptop. Not built: wrapping COSMIC's own settings pages, applications by rung, syncing data |
-| **M5** — the agent: doctor mode, proposals, session trust | 🟧 | The non-GUI half is built, in `v0.3.x`, and is experimental: the doctor is off by default, no model ships with it, and no real model has been tried (the tests use a scripted one). The rest is parked until after `0.4.0` |
+| **M4** — the desktop as a configuration, applications, data | 🟧 | Largely built, in the `v0.4.0-rc1` pre-release: COSMIC, TorqOS Settings, a panel applet, SSH tunnels, approval as a dialog. It has run on one physical machine, the owner's laptop. Not built: wrapping COSMIC's own settings pages, applications by rung, syncing data |
+| **M5** — the agent: TorqOS's own harness, unprivileged; it proposes, you approve | 🟧 | Experimental, on `main` only, and not released. `v0.3.x` released an earlier design (a small agent of TorqOS's own: `torq doctor`, session trust), which `main` has removed. On `main` the agent is TorqOS's own small API-only harness (ADR-064), run as the unprivileged account `torq-agent-<person>`, with its panel item and window and TorqOS's tools for it (`torq-mcp`). It asks its model only through `torq-model-proxy`, which records what it asks, with the person's API key kept as a TorqOS secret, or a local model (`torq-llm`). It only proposes changes, and every proposal waits for its person. Coding tools such as Claude Code and opencode are run by people in their own accounts or in projects' micro-VMs (`torq ai`, ADR-062), not as the agent. Stand-in models have answered the agent in unit tests and VM tests, and the real Anthropic once, by hand, outside a unit (2026-12-10). ([docs/AI-LAYER.md](docs/AI-LAYER.md), [docs/DECISIONS.md](docs/DECISIONS.md)) |
 | Later — owner-rooted boot security: the owner's Secure Boot keys, TPM2, disk encryption | ⬜ | Designed (ADR-033, [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md)); not built |
 
-Released: `v0.1.0` to `v0.3.2`. Not released: `0.4.0-rc1`, in preparation, which is the desktop and
-secrets (ADR-052, which lets the agent use a token or key without being able to read it).
+Released: `v0.1.0` to `v0.3.2`, and `v0.4.0-rc1` as a pre-release: the desktop and secrets
+(ADR-052, which lets the agent use a token or key without being able to read it; not a password
+manager). In `v0.4.0-rc1` secrets are command line only. On `main`, not released, an agent's use that asks waits
+for its person to approve it (at a terminal or in the panel applet's dialog), and TorqOS Settings has a Secrets page
+that does what `request system secret …` does: it lists the secrets, changes what each may be used
+for, deletes one, and takes a value typed twice in masked fields. It never shows a value, does not
+read one from a file (both stay in a terminal), and a value pasted into it stays in the clipboard.
 The roadmap is [docs/ROADMAP.md](docs/ROADMAP.md); design decisions and their reasons are recorded as
 ADRs in [docs/DECISIONS.md](docs/DECISIONS.md).
 
@@ -323,8 +328,7 @@ nix develop -c sh -c 'cd wire && cargo test'     # torq-wire, the words the thre
 | `free`, `size` | Nothing unfree in an image or the ISO; a new machine within its size budget |
 | `first-build-offline` | A first boot's configuration builds from what the installer carries, with nothing downloaded |
 | `commit-at` | `commit at`: a change approved now lands at its time, as the person who approved it; a cancelled one does not |
-| `doctor` | Doctor mode against a scripted model: it reads, a hostile log line taints the session, a tool that writes is refused, nothing is proposed |
-| `agent-proposals` | The broker holds each session's taint; a tainted proposal says why; a change that could cut the machine off applies only as a commit confirmed; session trust is bounded |
+| `agent-proposals` | Every proposal of an agent's waits for a person, who is told where it comes from; a change that could cut the machine off applies only as a commit confirmed; nothing applies an agent's proposal by itself |
 | `release-path` | What a changed `flake.lock` builds is what it names; TorqOS's own releases must be signed by the release key |
 | `backup` | The declared backup: its key kept outside the configuration, a restore as the folder's owner, every restore in the ledger |
 | `desktop` | The desktop boots to COSMIC's greeter and logs in; the approval dialog works (software rendering; smoothness is judged on real hardware) |
@@ -345,9 +349,10 @@ flake.nix          the entry point: packages, images, the ISO, VM tests, the mac
 modules/           the distribution, as NixOS modules (torq.* options)
 cli/               torqcli, the shell, and the ISO's installer (Rust)
 broker/            torq-broker, the privileged writer, ledger and rollback (Rust)
-agent/             torq-doctor, the agent's program: doctor mode and proposals (Rust; experimental)
+agent/             torq-agent-service (each person's agent: TorqOS's own small API-only harness, run unprivileged as torq-agent-<person>, asking its model only through torq-model-proxy) and torq-mcp (TorqOS's tools for it) (Rust; experimental)
+secrets/           torq-secrets, the daemon that uses a secret for a program that never reads it (Rust)
 wire/              torq-wire, the words of the broker's socket and the ledger, shared by the three (Rust)
-settings/          TorqOS Settings, the panel applet and the SSH-tunnels applet for the desktop (Rust)
+settings/          TorqOS Settings, the panel applet, the SSH-tunnels applet and the agent's applet and window for the desktop (Rust)
 scripts/           the release helpers (bump-version) and the COSMIC update helper
 templates/config/  the configuration repository each machine starts from
 hosts/             the image, the ISO installer, a development VM
