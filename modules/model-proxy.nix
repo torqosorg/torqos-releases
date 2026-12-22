@@ -7,8 +7,9 @@
 #    proxy passes each request to the model's service as it came and writes a line to that person's record
 #    (/var/lib/torq-model-proxy/<person>/, which the person reads and no agent does). It names the caller from
 #    the kernel's word (its socket diagnostics), never from what the caller says. It is also the agents' way to the
-#    sites they may reach (HTTPS_PROXY): sign-in, the owner's list (`torq.agent.network.hosts`), every site
-#    where the owner opens the web (`torq.agent.network.web`). Each site asked for is recorded, allowed or not.
+#    sites they may reach (HTTPS_PROXY): the owner's list (`torq.agent.network.hosts`), every site
+#    where the owner opens the web (`torq.agent.network.web`); and for projects' VMs with
+#    Claude Code, its sign-in (audit L2). Each site asked for is recorded, allowed or not.
 #
 # 2. The fence around the agents' accounts: a rule of the kernel's own packet filter, by the account a
 #    connection belongs to. An agent's account reaches the proxy (and the secrets daemon, which names its
@@ -50,7 +51,13 @@ let
     # And the account each person's projects' VMs run as (modules/agent-guest.nix): a caller on that socket is a
     # project's VM only as that account, in that person's project's unit; never as the person's agent's.
   } // lib.optionalAttrs projectsServed {
-    projects = { web = config.torq.agent.projects.web; accounts = projectAccounts; };
+    projects = {
+      web = config.torq.agent.projects.web;
+      # Claude Code signs in, and renews its sign-in, at `platform.claude.com`: allowed unlisted to the projects'
+      # VMs where it is a harness, and to no agent (audit L2; proxy/src/policy.rs, `SIGN_IN`).
+      sign_in = config.torq.agent.projects.harness.claude-code.enable;
+      accounts = projectAccounts;
+    };
   }));
   # Each account a person's projects' VMs run as, and that person (modules/agent-guest.nix); none where no harness is enabled.
   projectAccounts = config.torq.agent.projectAccounts;
@@ -60,6 +67,8 @@ let
   secretsPort = 7800; # wire/src/secrets.rs, `PORT`
   nft = lib.getExe pkgs.nftables;
   quoted = names: lib.concatMapStringsSep ", " (n: "\"${n}\"") names;
+  # NixOS's own nftables tables named as the fence's, whatever their family (one name, one table to look for).
+  nftOwnTables = lib.attrNames (lib.filterAttrs (_: t: t.name == "torq_agents") config.networking.nftables.tables);
   # The fence, as the kernel's packet filter takes it. A table of its own, replaced whole in one step (the
   # first two lines make "delete" safe where there is none yet). Only packets that belong to a socket of an
   # agent's account are judged; every other packet leaves the chain untouched (policy accept). An agent's
@@ -157,7 +166,7 @@ in
       default = [ ];
       example = [ "github.com" "*.githubusercontent.com" ];
       description = ''
-        The sites the agents may reach, besides their model and signing in to it. A name (`github.com`), or
+        The sites the agents may reach, besides their model. A name (`github.com`), or
         `*.name` for every site under it. None, by default. An agent's account reaches nothing on the network
         directly; a program run as an agent reaches a site only through TorqOS's model proxy, as HTTPS, and
         only a site listed here. Each site an agent asks for is recorded, allowed or refused (the agent's
@@ -203,6 +212,18 @@ in
         # empty everything before it loads its own rules, would empty the fence too.
         assertion = !(config.networking.nftables.enable && config.networking.nftables.flushRuleset);
         message = "networking.nftables.flushRuleset: with it, NixOS's firewall empties every table of the packet filter when it loads, and the fence that closes the agents' accounts' network (table inet torq_agents, ADR-057) with them. Leave it off (NixOS then replaces only its own tables), or take the agents away (`delete torq agent people`).";
+      }
+      {
+        # NixOS's nftables service replaces each table it has, by its name, when it loads: a table of NixOS's named as
+        # the fence's would take its place, and one that kept the lines the fence's check looks for would pass it. Its
+        # own rules and deletions are text, and could delete the fence's table or write another (the audit of
+        # 2026-12-18, N7).
+        assertion = nftOwnTables == [ ]
+          && !(lib.hasInfix "torq_agents" config.networking.nftables.ruleset)
+          && !(lib.hasInfix "torq_agents" config.networking.nftables.extraDeletions);
+        message = "networking.nftables: ${lib.concatStringsSep "; " (map (n: "the table networking.nftables.tables.${n}") nftOwnTables
+          ++ lib.optional (lib.hasInfix "torq_agents" config.networking.nftables.ruleset) "networking.nftables.ruleset"
+          ++ lib.optional (lib.hasInfix "torq_agents" config.networking.nftables.extraDeletions) "networking.nftables.extraDeletions")} names torq_agents, the table of the fence that closes the agents' accounts' network (ADR-057), which TorqOS alone loads (torq-agent-network.service). Give it another name.";
       }
     ];
 

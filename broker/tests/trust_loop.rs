@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 #![forbid(dead_code)]
 
+mod common;
+
 use torq_broker::{ledger::{Ledger, NewEntry}, policy::Actor, repo::Repo, Broker};
 use std::fs;
 use std::path::Path;
@@ -1513,13 +1515,9 @@ impl Confirmable {
     }
     /// The commands with CUR, PROFILE, LOG, SYS2 filled in: rebuild, build, activate, boot, schedule.
     fn commands(dir: &Path, build: &str, activate: &str, schedule: &str) -> [String; 5] {
-        let fill = |s: &str| {
-            s.replace("CUR", &dir.join("current-system").display().to_string())
-                .replace("PROFILE", &dir.join("profile").display().to_string())
-                .replace("LOG", &dir.join("log").display().to_string())
-                .replace("SYS2", SYS2)
-                .replace("DIR", &dir.display().to_string())
-        };
+        let (cur, profile, log) = (dir.join("current-system"), dir.join("profile"), dir.join("log"));
+        let (cur, profile, log, d) = (cur.to_str().unwrap(), profile.to_str().unwrap(), log.to_str().unwrap(), dir.to_str().unwrap());
+        let fill = |s: &str| common::fill_once(s, &[("CUR", cur), ("PROFILE", profile), ("LOG", log), ("SYS2", SYS2), ("DIR", d)]);
         [
             fill("echo rebuild >> LOG"),
             fill(build),
@@ -4200,4 +4198,40 @@ fn a_rebuild_that_already_switched_is_not_run_again_on_a_damaged_cache() {
         assert_eq!(b.apply(p.body.seq, "casey", false).is_ok(), runs_again, "switches: {switches}");
         assert!(!cache.exists(), "the damaged cache is removed either way (switches: {switches})");
     }
+}
+
+/// The fixtures' words are filled once (KNOWN-GAPS 6zzzh): the temporary folder `/build/.tmp2DIRYn` stays as it is,
+/// where filling one word after another made its log `/build/.tmp2/build/.tmp2DIRYnYn/log` once on GitHub.
+#[test]
+fn a_fixtures_word_in_a_folders_name_is_kept() {
+    let vars = [("LOG", "/build/.tmp2DIRYn/log"), ("DIR", "/build/.tmp2DIRYn")];
+    assert_eq!(common::fill_once("echo build >> LOG; ls DIR", &vars), "echo build >> /build/.tmp2DIRYn/log; ls /build/.tmp2DIRYn");
+}
+
+/// Started from an older boot entry (the owner, 2026-12-21): running a system an earlier entry recorded is said, as a
+/// note, and is no drift; one no entry recorded is drift as ever.
+#[test]
+fn an_earlier_ledgered_system_running_is_a_note_not_drift() {
+    let (dir, repo) = config_dir();
+    let link = dir.path().join("current-system");
+    std::os::unix::fs::symlink("/nix/store/aaa-system-1", &link).unwrap();
+    let rebuild = format!("ln -sfn /nix/store/bbb-system-2 {}", link.display());
+    let b = Broker::new(&repo, dir.path().join("state"), rebuild).with_current_system(&link).with_system_profile(dir.path().join("no-profile"));
+    b.init().unwrap();
+    let init_seq = b.ledger.read_all().unwrap().last().unwrap().body.seq;
+    let d = write_diff(dir.path(), "nl.diff", NIGHT_LIGHT);
+    let p = b.propose(&d, "Night light", Actor::User, false).unwrap();
+    let a = b.apply(p.body.seq, "casey", false).unwrap();
+    assert_eq!(a.body.data["system"], "/nix/store/bbb-system-2");
+    assert_eq!(b.status().unwrap().earlier, None, "the latest runs");
+
+    switch_to(&link, "/nix/store/aaa-system-1");
+    let s = b.status().unwrap();
+    assert_eq!(s.earlier, Some(init_seq));
+    assert!(s.problems().is_empty(), "{:?}", s.problems());
+
+    switch_to(&link, "/nix/store/zzz-never-built");
+    let s = b.status().unwrap();
+    assert_eq!(s.earlier, None);
+    assert!(s.problems().iter().any(|p| p.contains("switched outside the broker")), "{:?}", s.problems());
 }

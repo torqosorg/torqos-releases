@@ -256,12 +256,25 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// A command template with each `{name}` replaced by its shell-quoted value.
+/// A command template with each `{name}` replaced by its shell-quoted value, in one pass over the template: what a
+/// value put in is never read again for a placeholder (a value holding `{seq}` stays as it is). Any other `{` is kept.
 fn fill(template: &str, vars: &[(&str, &str)]) -> String {
-    let mut cmd = template.to_string();
-    for (k, v) in vars {
-        cmd = cmd.replace(&format!("{{{k}}}"), &shell_quote(v));
+    let mut cmd = String::with_capacity(template.len());
+    let mut rest = template;
+    'scan: while let Some(open) = rest.find('{') {
+        cmd.push_str(&rest[..open]);
+        rest = &rest[open..];
+        for (k, v) in vars {
+            if let Some(after) = rest[1..].strip_prefix(k).and_then(|r| r.strip_prefix('}')) {
+                cmd.push_str(&shell_quote(v));
+                rest = after;
+                continue 'scan;
+            }
+        }
+        cmd.push('{');
+        rest = &rest[1..];
     }
+    cmd.push_str(rest);
     cmd
 }
 
@@ -440,6 +453,10 @@ pub struct Status {
     /// The system the ledger says is running: recorded by init and after every rebuild (None if
     /// the last record has none, e.g. written by an older broker).
     pub ledgered_system: Option<String>,
+    /// The running system is not the last ledgered build but one an earlier entry recorded (that entry's number): the
+    /// machine was started from an older boot entry, say. A system the broker built and ran, so not drift: a note,
+    /// not a problem (the owner, 2026-12-21). A changed boot default is drift as ever.
+    pub earlier: Option<u64>,
     /// The last rebuild failed and could not restore the previous system (its ledger entry).
     pub unrestored: Option<String>,
     /// An apply or revert that was interrupted and not yet reconciled.
@@ -546,7 +563,7 @@ impl Status {
             ));
         }
         if let Some(want) = &self.ledgered_system {
-            if self.running_system.as_ref() != Some(want) {
+            if self.running_system.as_ref() != Some(want) && self.earlier.is_none() {
                 p.push(format!(
                     "running system is {}, not the last ledgered build {want}: it was switched outside the \
                      broker (e.g. another configuration built and switched to by hand, or an old boot entry)",
@@ -1719,6 +1736,14 @@ impl Broker {
         // The latest entry that recorded a system (init, or any rebuild). A null there (the link
         // could not be read) means unknown — not "fall back to an older one".
         let last_record = entries.iter().rev().find(|e| e.body.data.get("system").is_some());
+        let ledgered_system = last_record.and_then(|e| e.body.data["system"].as_str().map(String::from));
+        let running_system = self.running_system();
+        // Not the latest, but a system an earlier entry recorded running: the latest such entry.
+        let earlier = running_system
+            .as_deref()
+            .filter(|r| ledgered_system.as_deref().is_some_and(|l| l != *r))
+            .and_then(|r| entries.iter().rev().find(|e| e.body.data["system"].as_str() == Some(r)))
+            .map(|e| e.body.seq);
         let unrestored = last_record
             .filter(|e| e.body.data.get("restored") == Some(&json!(false)))
             .map(|e| format!("#{} {}", e.body.seq, e.body.kind));
@@ -1740,9 +1765,10 @@ impl Broker {
             head: self.repo.head().ok(),
             dirty: self.repo.ensure_clean().is_err() && self.repo.head().is_ok(),
             ledgered_commit: ledgered_commit(&entries),
-            running_system: self.running_system(),
+            running_system,
             next_boot: self.next_boot(),
-            ledgered_system: last_record.and_then(|e| e.body.data["system"].as_str().map(String::from)),
+            ledgered_system,
+            earlier,
             unrestored,
             interrupted,
             busy,
@@ -3996,6 +4022,17 @@ impl Broker {
 mod tests {
     use super::*;
 
+    /// A template is filled in one pass: a value is quoted and never read again for a placeholder, whatever it holds;
+    /// each placeholder is filled wherever it is, and a brace that is no placeholder (the shell's `${…}`) is kept.
+    #[test]
+    fn a_template_is_filled_once() {
+        let vars = [("system", "/nix/store/x-{seq}"), ("seq", "7"), ("deadline", "it's {system}")];
+        assert_eq!(
+            fill("{system} {seq}{seq} ${HOME} {deadline} {nope} {", &vars),
+            r"'/nix/store/x-{seq}' '7''7' ${HOME} 'it'\''s {system}' {nope} {"
+        );
+    }
+
     /// Which of Nix's lines say a cache is damaged: SQLite's three messages for a database it cannot read, in a file
     /// under the cache; not other SQLite faults (busy, disk full), not another folder's file, not an ignored fault.
     #[test]
@@ -4024,6 +4061,48 @@ mod tests {
         assert!(!may_run_again(&(None, None), &(p("/x"), None)), "a link made");
     }
 
+    /// A release whose commit carries an OpenPGP signature is fetched and refused for it, before git is asked to
+    /// verify anything: the release key is an SSH key, and only an SSH signature is taken (the audit of 2026-11-04,
+    /// A1; of 2026-12-18, its note 4). The commit is one of a local repository, signed by no one.
+    #[test]
+    fn a_release_signed_with_openpgp_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, state) = (tmp.path().join("releases"), tmp.path().join("state"));
+        fs::create_dir_all(&state).unwrap();
+        let git = |args: &[&str], input: &str| -> String {
+            let mut child = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", src.to_str().unwrap()], "");
+        let at = |args: &[&str], input: &str| git(&[&["-C", src.to_str().unwrap()], args].concat(), input);
+        let tree = at(&["mktree"], "");
+        let commit = |sig: &str| {
+            let text = format!(
+                "tree {tree}\nauthor r <r@r> 0 +0000\ncommitter r <r@r> 0 +0000\ngpgsig -----BEGIN {sig} SIGNATURE-----\n \n AAAA\n -----END {sig} SIGNATURE-----\n\nA release\n"
+            );
+            let rev = at(&["hash-object", "-t", "commit", "-w", "--stdin"], &text);
+            at(&["update-ref", &format!("refs/heads/{}", sig.to_lowercase()), &rev], "");
+            rev
+        };
+        let (pgp, ssh) = (commit("PGP"), commit("SSH"));
+        let b = Broker::new(tmp.path().join("repo"), &state, "true");
+        let err = format!("{:#}", b.release_signed(src.to_str().unwrap(), &pgp).unwrap_err());
+        assert!(err.contains("no SSH signature"), "{err}");
+        // One that looks like an SSH signature is fetched the same way and goes on to git's check, which refuses it.
+        let err = format!("{:#}", b.release_signed(src.to_str().unwrap(), &ssh).unwrap_err());
+        assert!(err.contains("not signed by the TorqOS release key") && !err.contains("no SSH signature"), "{err}");
+    }
+
     fn status(pending: Option<PendingConfirm>, overdue: bool, next_boot: &str) -> Status {
         Status {
             ledger: Ok(3),
@@ -4036,6 +4115,7 @@ mod tests {
             running_system: Some("/nix/store/new".into()),
             next_boot: Some(next_boot.into()),
             ledgered_system: Some("/nix/store/new".into()),
+            earlier: None,
             unrestored: None,
             interrupted: None,
             busy: None,
@@ -4072,5 +4152,19 @@ mod tests {
         assert!(p.len() == 1 && p[0].contains("next boot"), "{p:?}");
         let p = status(None, false, "/nix/store/old").problems();
         assert!(p.len() == 1 && p[0].contains("next boot"), "{p:?}");
+    }
+
+    /// Started from an older boot entry: running a system an earlier entry recorded is no drift, one none recorded is.
+    #[test]
+    fn an_earlier_ledgered_system_running_is_a_note_not_drift() {
+        let mut s = status(None, false, "/nix/store/new");
+        s.running_system = Some("/nix/store/older".into());
+        let p = s.problems();
+        assert!(p.len() == 1 && p[0].contains("switched outside the broker"), "{p:?}");
+        s.earlier = Some(2);
+        assert!(s.problems().is_empty(), "{:?}", s.problems());
+        // The boot default is still drift.
+        s.next_boot = Some("/nix/store/other".into());
+        assert!(s.problems().iter().any(|p| p.contains("next boot")), "{:?}", s.problems());
     }
 }

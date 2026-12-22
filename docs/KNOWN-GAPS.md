@@ -132,10 +132,11 @@ Open issues found while bringing up M1 (2026-10-30). Fix with a failing test fir
    loader's entry: a profile set while the boot-loader install failed counts as restored. The
    activation is not run under `systemd-run` as the broker's plain switch is (`torq-switch`): a change that kills the
    user's session kills the broker mid-switch (recovered by reconcile, but noisy).
-6c. **`request system update` trusts the user's fetch:** `nix flake update` runs as the user, so their
-   environment (proxy, CA, `NIX_CONFIG`) shapes the narHash written to the lock, and root builds
-   that store path without re-fetching. The ledgered rev may then not identify what was built.
-   Fix: the broker re-fetches changed locked inputs as root and compares narHashes.
+6c. **Fixed: `request system update` trusted the user's fetch.** `nix flake update` runs as the user, so their
+   environment (proxy, CA, `NIX_CONFIG`) shapes the narHash written to the lock. The broker, before it builds a
+   commit that changes the lock, fetches each changed input again as root by its rev and compares the hash
+   (`check_inputs`, `broker/src/lib.rs`; `tests/release-path.nix`), so the ledgered rev identifies what was
+   built. (Marked fixed after the audit of 2026-12-18, N3, found this entry still reading as open.)
 
 6d. **Service limits** (ADR-013; services are NixOS's own since ADR-025): the SSH key check and the
    key listing run in the CLI only (at commit and revert); an agent proposing
@@ -439,7 +440,7 @@ The audit of 2026-11-04 (end of M2, `docs/AUDIT-2026-11-04.md`), kept as written
 
 | # | What | Status |
 |---|---|---|
-| A1 | The release check accepted an OpenPGP- or X.509-signed commit (git handed it to gpg and the caller's keyring) | fixed: only an SSH signature, checked before git verifies; gpg's and X.509's programs `false`, no caller's home (cli/src/release.rs, a test with a PGP-signed commit) |
+| A1 | The release check accepted an OpenPGP- or X.509-signed commit (git handed it to gpg and the caller's keyring) | fixed: only an SSH signature, checked before git verifies; gpg's and X.509's programs `false`, no caller's home (cli/src/release.rs, a test with a PGP-signed commit; at the broker, `release_signed`'s unit test `a_release_signed_with_openpgp_is_refused` since 2026-12-20, the audit of 2026-12-18's N4: a local repository's commit fetched and refused, not a whole lock through `nix`) |
 | A2 | A lock's content hash, not its signed `rev`, decides what is built: a lock someone else wrote can pair the newest signed rev with older source in the store | fixed: the broker re-fetches each changed input as root and checks its hash, and TorqOS's own releases' signatures (`broker/src/inputs.rs`, `tests/release-path.nix`); two ways round it were closed after the audit of 2026-11-08 (6zs) |
 | A3 | `stable` could move to an older release; `show \| compare` shows dates, not versions | mostly fixed: CI refuses a release not newer than `stable`'s version (release.yml); torqcli names TorqOS by version in `show \| compare` and at `commit` (`torq 0.2.1 (2026-11-05) -> 0.2.2 (2026-11-07)`: the running one from /etc/os-release, the release's from the commit fetched to check its signature, no second fetch: its number from `cli/Cargo.toml`, its tag, a pre-release included, from the signed message) and says an older number is a downgrade, whatever the dates (a pre-release and its release: by date, as the running side never says a pre-release) (cli/src/release.rs, session.rs `software_is_shown_as_versions`); a source other than the releases, or one without a version, still by date. Open: refusing an older version or a pre-release on `stable` unless the person confirms |
 | A4 | First-boot setup ledgered change #1 when the switch failed before the new system took, leaving the image with no account | fixed: ledgered only if the new system runs or is the boot default; otherwise nothing set up, setup asks again (broker/src/lib.rs `set_up`, its test) |
@@ -2085,7 +2086,8 @@ Its §5 lists claims without a test.
      conversation; the command shows all of it. Neither has been seen on a real desktop or with the real
      Claude Code's record (only the VM test's stand-in model's, and unit tests' fixtures).
    - **Whether a first sign-in completes inside the fence is not known.** `platform.claude.com`, where the
-     sign-in is exchanged and renewed, is always allowed. Claude Code 2.1.316 also names addresses at
+     sign-in is exchanged and renewed, was always allowed (since 2026-12-20 only to projects' VMs with Claude Code as
+     a harness, or where the owner lists it: audit L2). Claude Code 2.1.316 also names addresses at
      `api.anthropic.com` that it asks after signing in, and a direct connection there is refused. A Claude
      Code already signed in answers with them refused (measured, 2026-11-16); signing in from nothing could
      not be tried without the owner's own account. If it fails, the way through today is to list
@@ -2502,7 +2504,7 @@ Its §5 lists claims without a test.
      call fails or cleans to nothing.
 
 6zzzf. **The audit before 0.4.0 (2026-12-18, `docs/AUDIT-2026-12-18.md`; by reading only, nothing in it was run).**
-   No high finding. All open on the day it was written; M1 and L6 fixed since, on `work/project-account` (below):
+   No high finding. All open on the day it was written; M1 and L6 fixed since, on `work/project-account`, and L5 on `work/fence-aliases` (below):
    - **M1, medium, fixed 2026-12-18 on `work/project-account` (ADR-062, amended): the person's agent and their
      projects' VMs were one account** (`torq-agent-<person>`), and the agent's unit may write the whole of that
      account's home, where the VMs kept their disks, their hypervisor's sockets and (in the session folder) each
@@ -2526,7 +2528,11 @@ Its §5 lists claims without a test.
      the agent's home, and one account serves all of a person's projects (6zzzd).
    - **L1, low, open:** the projects' fence on the way back covers what was in the folder when the VM started; a
      `.git`, `.envrc`, `.mcp.json` or `.claude/settings.json` that did not exist can be made by the VM.
-   - **L2, low, open:** the tunnel to `platform.claude.com` is open to every agent and not recorded, and since
+   - **L2, low, fixed 2026-12-20 on `work/sign-in` (ADR-057, amended):** `platform.claude.com` is allowed unlisted only
+     to the projects' VMs where Claude Code is a harness, no longer to every agent; an agent reaches it where the
+     owner lists it. A Claude Code run with `torq agent run` that renews its sign-in there now needs the host listed.
+     Tested in the proxy's unit and socket tests, not in a VM. Before:
+     the tunnel to `platform.claude.com` is open to every agent and not recorded, and since
      ADR-064 TorqOS's own agent signs in nowhere. Looked at with M1's fix and left: it is not only the internal
      agent's. Claude Code signs in inside a project's VM (`torq.agent.projects.harness.claude-code`), which with
      `torq agent projects web false` has no other way to that host, and a Claude Code run with `torq agent run`
@@ -2538,8 +2544,21 @@ Its §5 lists claims without a test.
      read and linted, and is first run by the next release.
    - **L4, low, open:** the broker fetches a changed lock's inputs again as root, whatever their kind (an
      administrator's approved change is needed first).
-   - **L5, low, open:** NixOS's old names for units (`jobs`, `boot.systemd.services`, `boot.systemd.sockets`) go
-     round the units' fence (an administrator's approval is needed).
+   - **L5, low, fixed 2026-12-20 on `work/fence-aliases`:** NixOS's old names for units went round the units' fence
+     (an administrator's approval was needed). The fence (`modules/settings-fence.nix`) now refuses every rename in
+     this nixpkgs whose new name is a place it fences: `jobs`, `boot.systemd.services`, `boot.systemd.sockets` and
+     `boot.systemd.targets` (the last not in the audit), beside `users.extraUsers` and `users.extraGroups`; a unit
+     named for a whole type (`systemd.units.service`, `socket`, … and the same under `systemd.user.units`: written
+     as a drop-in, `service.d`, it applies to every unit of the type); the agents' slice (`systemd.slices.torq-*`)
+     and its parent by name (`systemd.slices.torq`, `systemd.units.torq.*`); `systemd.user.units.torq-*`. Found on the
+     way and not in the audit: NixOS's modular services (`system.services.<name>`) name the units they make by
+     joining their nested names with `-`, so `system.services.torq` with a service `broker` inside it added to
+     `torq-broker.service`; the tree's `system.services` is refused when any name it would give a unit starts
+     with `torq-` (said when the system is evaluated, not early by torqcli, whose fence is the patterns). Tests:
+     `checks.tree`, six cases (`nixos-fence-alias-jobs`, `-alias-boot`, `-dropin-all`, `-slice`, `-slice-parent`,
+     `-modular`) and `nixos-modular-ok` (a modular service named `torque` is not refused); each guard was removed
+     once and its case failed. Not done: the audit's better fix, every TorqOS unit checked as built the way the
+     agent's are (`modules/agent-units-check.nix`); a unit file a package brings is still out of the fence's sight.
    - **L6, low, fixed 2026-12-18 on `work/project-account`:** each agent's account (`modules/agent.nix`), the
      projects' accounts (`modules/agent-guest.nix`) and `torq-secrets` (`modules/secrets.nix`) are asserted, as
      `torq-check`, the proxy and `torq-llm` are: a system account in no group but its own (an agent's in the
@@ -2548,7 +2567,22 @@ Its §5 lists claims without a test.
      name, by group, or as `*`). `checks.agent-assertions` has each case (an evaluation, passed 2026-12-18). Not
      done: fencing `users.users.torq-*` or `users.groups.*.members` in the tree (the assertion refuses the result,
      whoever set it), and the warning in `mayPropose.settings`' text about `users`, `nix` and `boot`.
-   - The notes (N1 to N7) are in the audit; N3 says 6c above reads as open and is fixed.
+   - The notes (N1 to N7) are in the audit. Done on `work/fence-internal` (2026-12-20): **N3**, 6c above now says
+     it is fixed. **N6**, the internal settings a tree could still set are fenced (`modules/settings-fence.nix`):
+     `torq.secrets.package`, `torq.desktop.settingsPackage`, and the projects' `torq.agent.guest`, `guestModules`,
+     `microvmModule`, `nixosSystem` and `projectPrograms` (the programs root's `torq-project-prepare` runs). **N7**,
+     the two look-alikes are refused by assertions, whoever wrote them (the tree or an attached .nix file): an
+     /etc entry that polkit would read before `00-torq-agents.rules` (by its name or where it lands, `..` and all,
+     or a folder of its own at `polkit-1` or `polkit-1/rules.d`; `modules/agent.nix`), and a NixOS nftables table
+     named `torq_agents` (by its attribute or its `name`) or `networking.nftables.ruleset`/`extraDeletions` naming
+     it (`modules/model-proxy.nix`). And the fence patterns N7 listed as untested got cases where a case was missing:
+     `torq.cli.package`, `nixpkgs`, `systemd.timers.torq-*`, `security.pam.services.sudo`. Tests: `checks.tree`
+     (eight new cases) and `checks.agent-assertions` (six refusals and two that are not refused). **Not covered:**
+     a package whose `share/polkit-1/rules.d` holds a rules file named to sort first still answers first (polkit
+     reads that folder too, and what a package holds is only known once it is built); `nft` run by some other
+     unit of the administrator's can still change the table (6zzx, the fence check at each agent start sees a
+     table deleted, not one rewritten to keep its lines). N1 is words in the audit; N2 was already handled in
+     `modules/agent-guest.nix` (an assertion); N4, N5 are open as written.
 
 6zzzg. **A machine builds TorqOS's own programs itself, and a commit evaluates twice: both after 0.5.0**
    (the owner, 2026-12-18, after the 0.4.0 ISO on a 2017 iMac 27" with a Fusion Drive: its first commit took 12
@@ -2573,22 +2607,60 @@ Its §5 lists claims without a test.
    machine from the first release that carries `torq.binaryCache.enable`; a 0.5.0 machine trusts it only after it
    updates to that release (compiling once more on the way). Not yet seen on a machine: that a commit then downloads
    instead of compiling is expected, not observed.
-   **The double evaluation, 2026-12-19 (ADR-069, built; unreleased):**
+   **The double evaluation, fixed in v0.5.2 (2026-12-20; ADR-069, PR #13):**
    torqcli evaluates nothing for a plain `commit`. It asks the password first; the broker then evaluates the change
    once, as root under its lock, sends torqcli what it found (SSH before and after, warnings, a failure), torqcli
    shows it and asks "Commit?" (within 2 minutes; no answer is a no), and on a yes the broker builds the very
    derivation it evaluated. A no, a failed evaluation or a change made meanwhile leaves a "declined" entry in the
    ledger. What the person sees changes: a mistake in the configuration is now reported after the password, not
    before it (`commit check` still finds it without one). Checked: the unit tests (broker `tests/ask.rs`, 12) and
-   six VM tests (agent-check with a commit by an agent's person end to end, trust-loop, socket, commit-at, tree,
-   image) on rogertorq; the full check is next. Not measured on the iMac.
+   the full check on rogertorq (every check passed there at 33685a8, alone or in the run, but `installer`, see
+   6zzzi, and `local-model`, which that CPU cannot build), 46 of 46 on GitHub at 33685a8, and the release run of
+   v0.5.2 (45 tests and the images). Not measured on the iMac: how long a commit takes there now is open.
 
 6zzzh. **The v0.5.1 release needed two reruns' worth of help (2026-12-19).** (1) Its tag predates the fix that gives
    `cache.yml` user namespaces, so its `cache` job could not build torqcli (its filter tests run bubblewrap in the
    sandbox, which Ubuntu's AppArmor refuses); the cache was filled for v0.5.1 by the fixed workflow, checked out at
    the tag, and the release's own `cache` job then downloaded what it would have built. (2) In the release's test
-   run, the broker's unit test `only_its_author_confirms_a_commit_confirmed` (`broker/tests/trust_loop.rs:1936`)
+   run, the broker's unit test `only_its_author_confirms_a_commit_confirmed` (`broker/tests/trust_loop.rs`)
    failed once inside the `local-model` job ("build command failed (exit status: 1)" from its stand-in build
-   command), and passed in the other 44 jobs and on the rerun: a flake, not explained. Open. Earlier on GitHub the
-   broker's tests also once hit Nix's "malformed database schema" SQLite error (2026-12-18): possibly the same
-   cause, shared state between tests run in parallel.
+   command), and passed in the other 44 jobs and on the rerun. **Explained and fixed 2026-12-20 (`work/fill-once`):**
+   the test's own fault, not the broker's. Its log says `sh: /build/.tmp2/build/.tmp2DIRYnYn/log: No such file`: the
+   fixture filled its words (CUR, PROFILE, LOG, SYS2, DIR) one after another, and the temporary folder's random name
+   (`.tmp2DIRYn`) held `DIR`, which the last replacement then rewrote inside the path LOG had already put in. The fixtures of
+   `trust_loop.rs` and `ask.rs` now fill their words in one pass (`broker/tests/common/mod.rs`, test
+   `a_fixtures_word_in_a_folders_name_is_kept`). The broker's own `fill` (the commands' `{system}`, `{seq}`, …; not the rebuild
+   command's `{repo}` and `{flake}`, filled apart) had the same shape; no value it is given can hold a placeholder today, but it now fills in one pass too and a value
+   is never read again (test `a_template_is_filled_once`, which fails against the old code). Earlier on GitHub the
+   broker's tests were said to have hit Nix's "malformed database schema" SQLite error (2026-12-18): a passing run
+   prints exactly that line, from the stand-in for a damaged cache (`trust_loop.rs`, the test of a damaged Nix
+   cache), so that sighting may have been the test's own output; the run it came from was not found again.
+
+6zzzi. **The check host's disk got slower: `installer` no longer passes on rogertorq (2026-12-20).** The installer
+   test's step that writes the image to the target disk and reads it back ("TorqOS is on vda.") has a 1200 s
+   timeout. On rogertorq it took 943 s and 1002 s on 2026-12-18 and more than 1200 s twice on 2026-12-19/20 (the
+   second alone on a quiet host; the image the same 7.1 GB), with the root SSD at 45–50% against 22–39% before.
+   The same check passes on GitHub (36 min). After the failure its VM did not shut down, and the check hung until
+   the VM was killed by hand. Other VM tests booted slowly there in the same full check ("Shell did not start in
+   time": `agent-home`, `agent-mcp`, `model-key`, `tunnels`) and passed when run again alone. Open: why the disk is slower
+   (fill, btrfs, the SSD itself), and whether the step's timeout should allow for a slow disk.
+   **Measured 2026-12-20: not the disk, nor torq's code; the cost of running a VM inside this VM.** On rogertorq itself
+   `zstd -dc` of the test's image (7.1 GB) piped to `sha256sum` takes 27 s, and the root SSD writes at 221 MB/s and
+   reads at 1.6 GB/s (`dd`, 1 GiB, direct I/O; btrfs 47% full, 118 GiB unallocated, healthy). In the failed run
+   (`/data/checks/2026-12-19-one-evaluation-33685a8-rerun`) the installer's `torq install` had used 26 min 51 s of
+   CPU inside the test's VM for the same work (the check of its own copy, the write, the read back): the time goes
+   in the guest, a KVM VM nested in ESXi, not in the host's disk. (`/data`, the 700 GB disk, writes at 32 MB/s, but
+   the builds do not run there.) What made it slower than on 2026-12-18 is not known; the ESXi host's own load is
+   not visible from here. Left open: raising that step's 1200 s, which would only make this host's check pass
+   and tests nothing more; GitHub passes it.
+
+6zzzj. **A warning that the machine is not as its ledger says outlived the fix by up to 15 minutes (found on the
+   laptop, 2026-12-21; fixed the same day, `work/status-again`).** `torq-status` (each new shell prints its finding,
+   `/run/torq/drift`) runs on a 15-minute timer and during every switch. A commit or repair that puts the machine right
+   runs it mid-switch, while the broker holds its lock: the check says "a broker operation is running", compares
+   nothing and keeps the earlier finding, so new shells still said "not as its ledger says" until the timer's next run.
+   Seen on the laptop: started from an older boot entry, a repair (#364) and an update (#366) at 19:12–19:13, and the
+   19:08 finding printed until 19:28. Now a check that finds the broker busy looks again 30 s later, until it can
+   compare (`modules/broker.nix`; `tests/trust-loop.nix` holds the lock while the check runs and waits for the finding
+   to go without starting the check again). And the laptop's state itself is supported since ADR-070: started from an
+   older boot entry, an earlier ledgered system runs; that is said, not reported as drift.

@@ -111,6 +111,26 @@ let
     # A file named as a module directive, NixOS's old name for users.users (audit of 2026-11-01).
     nixos-fence-underscore-file = c: c.torq.broker.rebuildCommand;
     nixos-fence-alias-users = c: c.users.users.dev.hashedPassword;
+    # NixOS's old names for systemd's places, and the ways to TorqOS's units by another name (the audit of
+    # 2026-12-18, L5): `jobs`, `boot.systemd.*`, a drop-in for every service, the agents' slice, and a modular
+    # service whose nested names make `torq-broker`.
+    nixos-fence-alias-jobs = c: c.systemd.services.torq-broker-init.enable;
+    nixos-fence-alias-boot = c: c.systemd.sockets.torq-broker.socketConfig.SocketMode;
+    nixos-fence-dropin-all = c: c.systemd.units.service.text;
+    nixos-fence-slice = c: c.systemd.slices.torq-agents.bindsTo;
+    nixos-fence-slice-parent = c: c.systemd.slices.torq.sliceConfig.MemoryMax;
+    nixos-fence-modular = c: c.systemd.services.torq-broker.serviceConfig.Environment;
+    # TorqOS's internal settings (the audit of 2026-12-18, N6): the programs root runs for a project, the projects'
+    # VMs' system, the secrets daemon and TorqOS Settings as built.
+    nixos-fence-internal-programs = c: c.torq.agent.projectPrograms;
+    nixos-fence-internal-guest = c: c.torq.agent.guest.cmdline;
+    nixos-fence-secrets-package = c: c.torq.secrets.package.outPath;
+    nixos-fence-settings-package = c: c.torq.desktop.settingsPackage.outPath;
+    # Patterns no case named before (the same audit, N7's list).
+    nixos-fence-cli-package = c: c.torq.cli.package.outPath;
+    nixos-fence-nixpkgs = c: c.nixpkgs.config.allowUnfree;
+    nixos-fence-timer = c: c.systemd.timers.torq-status.enable;
+    nixos-fence-pam-sudo = c: c.security.pam.services.sudo.rootOK;
     # Config files: only .nix files inside the config repo (config-files.json).
     config-bad-dotdot = c: c.networking.hostName;
     config-bad-abs = c: c.networking.hostName;
@@ -135,6 +155,7 @@ let
     lib.optional (nixosGood != nixosExpect) "nixos-good: got ${builtins.toJSON nixosGood}"
     ++ lib.optional ((configOf "host-empty").virtualisation.docker.enable) "host-empty: docker on without a nixos/ file"
     ++ lib.optional (fenceOk != "hi") "nixos-fence-ok: motd-torq/x is not fenced, got ${builtins.toJSON fenceOk}"
+    ++ lib.optional (tryValue (configOf "nixos-modular-ok").systemd.services.torque.serviceConfig.ExecStart == null) "nixos-modular-ok: a modular service named torque (not torq-…) was refused"
     ++ lib.optional (!fenceFixture) "cli/src/nixos-fixture.json: its fence is not modules/settings-fence.nix's"
     ++ lib.optional (tryValue (configOf "config-good").services.httpd.virtualHosts."from-a-file".documentRoot != "/srv/file") "config-good: the attached file did not take effect"
     ++ lib.optional (tryValue (configOf "config-good").networking.domain != "from-the-top") "config-good: the file attached at the top did not take effect"
