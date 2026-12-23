@@ -2664,7 +2664,7 @@ Its §5 lists claims without a test.
    to go without starting the check again). And the laptop's state itself is supported since ADR-070: started from an
    older boot entry, an earlier ledgered system runs; that is said, not reported as drift.
 
-6zzzk. **A machine in dev mode could not update to any 0.5.x (found on rogertorq, 2026-12-22; the fix is for v0.5.5).**
+6zzzk. **A machine in dev mode could not update to any 0.5.x (found on rogertorq, 2026-12-22; fixed in v0.5.5, PR #31).**
    Dev mode pinned Claude Code by a release manifest of TorqOS's own (`modules/claude-code-manifest.json`, 2.1.316,
    the download a plain binary), and the projects' VMs used the same pin. nixpkgs of 2026-12-16 (in every 0.5.x)
    unpacks Claude Code's download with zstd and is itself newer (2.1.347), so the pinned build failed ("zstd:
@@ -2673,7 +2673,10 @@ Its §5 lists claims without a test.
    and the check `claude-code` builds it. Also seen there: the broker's refusal printed the rebuild command, cut
    short, and not the build's own error, and the error is not kept anywhere a person can read it: open.
 
-6zzzl. **Snapshots are deleted one at a time (the owner, 2026-12-22; open).** `request system snapshot delete <n>` takes
+6zzzl. **Snapshots were deleted one at a time (the owner, 2026-12-22; built the same day, PR #34).** `request system snapshot delete <n>` takes
    one change number. Freeing the room several hold (rogertorq, 2026-12-22: five of the day's held 43 GB of deleted
    coverage files) means one command, and one password, for each; `set torq snapshots keep` only ever drops the
-   oldest. Wanted: several numbers (and a range) in one request, one comparison of what goes and one password.
+   oldest. Now `request system snapshot delete 13,15` or `13-22` (a span: the snapshots there are in it) deletes them
+   with one password; the broker checks every one first (a snapshot still here, none named twice), so a typo deletes
+   none, and each deletion is its own entry. No list of what a span takes is shown before the password: what was
+   deleted is said after. (`broker/tests/trust_loop.rs`, torqcli's session tests, `tests/snapshots.nix`.)
