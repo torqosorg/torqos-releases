@@ -90,6 +90,9 @@ pub struct Broker {
     nix_cache: Option<PathBuf>,
     /// The agent account this run acts for (ADR-051 3; `--agent`): None, a person or the machine.
     agent: Option<String>,
+    /// Whether an operation cut short is finished here (`reconcile`) before this one: not for a change of a
+    /// person's own approved without a password, which leaves it to an administrator (KNOWN-GAPS 6zf).
+    reconciles: bool,
     /// The backups the configuration declares, and where their keys are (ADR-038, backup.rs).
     backup: backup::Backups,
     /// Where the values of the secrets are, and what encrypts them (ADR-052, secrets.rs).
@@ -246,6 +249,8 @@ pub const AGENT_WAITING_MAX: usize = 20;
 /// How many of the agent's newest proposals not yet applied are judged for the waiting count.
 pub const AGENT_WAITING_LOOK: usize = 100;
 pub const AGENT_REFUSALS_AN_HOUR: usize = 30;
+/// How many proposals a person who is no administrator may leave waiting (KNOWN-GAPS 6zf).
+pub const PERSON_WAITING_MAX: usize = 20;
 
 /// How often the rollback of an unconfirmed commit may fail to take before it is ledgered as not
 /// restored (below the timer's 60 tries, so the timer's own runs reach it).
@@ -287,6 +292,50 @@ const SSH_KEPT: &str = "ssh-head.json";
 /// How long a build's stderr is still passed on after the build has ended: anything it left running may hold the
 /// pipe open for good, and the broker must not wait on that with its lock held.
 const STDERR_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Why a rebuild failed, as a person can read it (KNOWN-GAPS 6zzzk), from what it wrote on stderr: the services
+/// that would not start in the new system (switch-to-configuration's "the following units failed"), or Nix's first
+/// error with its reason and the last line the failed build printed. Store paths are given by their names only.
+/// None: neither is there, and the command is said instead.
+fn why_rebuild_failed(stderr: &str) -> Option<String> {
+    let short = |s: &str| -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(at) = rest.find("/nix/store/") {
+            out.push_str(&rest[..at]);
+            let after = &rest[at + "/nix/store/".len()..];
+            let hashed = after.len() > 33 && after.as_bytes()[32] == b'-' && after[..32].bytes().all(|b| b.is_ascii_alphanumeric());
+            rest = if hashed { &after[33..] } else { after };
+        }
+        out.push_str(rest);
+        out.chars().filter(|c| !c.is_control()).take(400).collect()
+    };
+    let lines: Vec<&str> = stderr.lines().collect();
+    let failed: Vec<&str> = lines.iter().filter_map(|l| l.trim().strip_prefix("warning: the following units failed: ")).collect();
+    if !failed.is_empty() {
+        return Some(short(&format!("these services failed to start in the new system: {}", failed.join(", "))));
+    }
+    let first = lines.iter().position(|l| l.starts_with("error:"))?;
+    let mut said = lines[first].to_string();
+    let mut last_log = None;
+    for l in &lines[first + 1..] {
+        let Some(t) = l.strip_prefix("       ") else { break };
+        match t.strip_prefix("> ") {
+            Some(log) if !log.trim().is_empty() => last_log = Some(log.trim()),
+            Some(_) => {}
+            None if t.starts_with("Reason:") => {
+                said.push(' ');
+                said.push_str(t.trim());
+            }
+            None => {}
+        }
+    }
+    if let Some(log) = last_log {
+        said.push_str(" Its last line: ");
+        said.push_str(log);
+    }
+    Some(short(&said))
+}
 
 /// Whether one line of Nix's says that a database of its own, under `within` ("(in '<cache>/"), is damaged, and that
 /// this ended it: Nix names the file in its SQLite errors, so the store's own database (/nix/var/nix/db) is never
@@ -832,6 +881,7 @@ impl Broker {
             releases_file: PathBuf::from(torq_wire::releases::FILE),
             nix_cache: None,
             agent: None,
+            reconciles: true,
             backup: backup::Backups::default(),
             secrets: secrets::Store::default(),
             ask_wait: std::time::Duration::from_secs(ask::WAIT_SECONDS),
@@ -1495,6 +1545,12 @@ impl Broker {
         self
     }
 
+    /// `false`: an operation cut short is refused, not finished, by this run (the socket's `--own-settings`).
+    pub fn reconciling(mut self, reconciles: bool) -> Self {
+        self.reconciles = reconciles;
+        self
+    }
+
     /// The agent account this run acts for, and the person it serves; refused if it names none, or one
     /// the broker's map does not.
     pub fn acting_agent(&self) -> Result<(&str, &str)> {
@@ -1622,18 +1678,40 @@ impl Broker {
         data
     }
 
-    /// Compare the machine with its ledger. Read-only, but under the lock: during an operation the
-    /// comparison would be meaningless, so it reports `busy` instead.
+    /// Compare the machine with its ledger. Read-only. During an operation the comparison would be
+    /// meaningless, so it reports `busy` instead.
     pub fn status(&self) -> Result<Status> {
+        // The checks first, outside the lock: they read the whole ledger and history, and someone
+        // looping `status` must not hold the lock most of the time, making others' changes wait and
+        // fail as busy (KNOWN-GAPS 6zf). Then the lock, briefly: what the checks read has not moved,
+        // or they ran beside an operation and are made again, under it.
+        let before = self.moment();
+        let unlocked = self.facts(None)?;
         // Waiting as an operation does: a stream of quick ones (refused proposals, say) must not make
         // every check "busy" and so silent (the audit of M3, M1). Busy means a real operation.
         let lock = match Lock::acquire(&self.state_dir) {
-            Ok(l) => Some(l),
-            Err(e) if e.downcast_ref::<Busy>().is_some() => None,
+            Ok(l) => l,
+            Err(e) if e.downcast_ref::<Busy>().is_some() => return self.facts(Some(Lock::busy(&self.state_dir))),
             Err(e) => return Err(e),
         };
-        let busy = lock.is_none().then(|| Lock::busy(&self.state_dir));
-        self.facts(busy)
+        if self.moment() == before {
+            return Ok(unlocked);
+        }
+        let s = self.facts(None);
+        drop(lock);
+        s
+    }
+
+    /// What an operation changes that `status` reads: the ledger's length, an operation's
+    /// `pending.json`, the configuration's HEAD, the running system and the next boot's.
+    fn moment(&self) -> (Option<u64>, bool, Option<String>, Option<String>, Option<String>) {
+        (
+            fs::metadata(self.ledger.path()).ok().map(|m| m.len()),
+            self.pending_path().exists(),
+            self.repo.head().ok(),
+            self.running_system(),
+            self.next_boot(),
+        )
     }
 
     /// Each change the ledger says was made, against the repository's commit for it: there, approved
@@ -2211,6 +2289,28 @@ impl Broker {
         })
     }
 
+    /// A person who is no administrator may leave at most `PERSON_WAITING_MAX` of their proposals waiting (KNOWN-GAPS
+    /// 6zf): each stays in the ledger for good, as large as a request may be (8 MiB), and only an administrator applies
+    /// another's change to the machine. Done is applied or declined, as for an agent's; a person declines their own.
+    /// Whose they are is the kernel's word, as the socket gave it (`Ledger::caller`): without one, nothing is counted.
+    pub fn person_may_propose(&self) -> Result<()> {
+        let Some(me) = self.ledger.caller() else { return Ok(()) };
+        let entries = self.ledger.read_all()?;
+        let done: std::collections::HashSet<u64> = entries
+            .iter()
+            .filter(|e| matches!(e.body.kind.as_str(), "applied" | "declined"))
+            .filter_map(|e| e.body.data["proposal"].as_u64())
+            .collect();
+        let mine = entries
+            .iter()
+            .filter(|p| p.body.kind == "proposal" && p.body.actor == "user" && p.body.data["caller"].as_str() == Some(me) && !done.contains(&p.body.seq))
+            .count();
+        if mine >= PERSON_WAITING_MAX {
+            bail!("refused: {mine} of your proposals are neither applied nor declined (at most {PERSON_WAITING_MAX}): decline those of your own that will not be applied (request system decline <n>), or ask an administrator to apply or decline them");
+        }
+        Ok(())
+    }
+
     pub fn propose(&self, diff_path: &Path, reason: &str, actor: Actor, tainted: bool) -> Result<Entry> {
         self.propose_on(None, diff_path, reason, actor, tainted)
     }
@@ -2415,13 +2515,32 @@ impl Broker {
         // The inputs whose `locked` changed: what is fetched again, and checked against the release key.
         let changes = inputs::changed(&old, &new)?;
         // The releases in a form not bound to a commit the key signed (a tarball): refused before anything is
-        // fetched; the releases as git: checked below, at their address now.
+        // fetched, in their own words (before the check of this machine's files below, which a test's releases,
+        // a folder, would trip first); the releases as git: checked below, at their address now.
         let mut signed = vec![];
         for (name, locked) in &changes {
             match releases.verdict(locked) {
                 torq_wire::releases::Verdict::Other => {}
                 torq_wire::releases::Verdict::Release(rev) => signed.push((name.clone(), rev)),
                 torq_wire::releases::Verdict::Refused(why) => bail!("refused: {name}: {why}"),
+            }
+        }
+        // A folder of this machine's or an address of its files, outside dev mode as this commit's tree has it
+        // (nixos/torq.json, `torq dev enable true`): refused before root fetches it into the store, which everyone
+        // reads (the audit of 2026-12-18, L4). A tree that cannot be read is not dev mode. The releases as git at an
+        // address the machine's own setting names (/etc/torq/releases.json, `url` or `former`, which no tree writes;
+        // a test's is a folder) are not refused here: they are checked against the release key below.
+        let dev = self
+            .repo
+            .text_at_most(commit, "nixos/torq.json", 1 << 20)
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .is_some_and(|t| t["dev"]["enable"] == serde_json::json!(true));
+        for (name, locked) in &changes {
+            if matches!(releases.verdict(locked), torq_wire::releases::Verdict::Release(_)) {
+                continue;
+            }
+            if let Some(why) = inputs::refused(locked, dev, &|p| fs::canonicalize(p).ok()) {
+                bail!("refused: {name}: flake.lock names {why}");
             }
         }
         let fetch = inputs::to_fetch(&changes);
@@ -2942,6 +3061,16 @@ impl Broker {
             self.clear_pending()?;
             return Ok(None);
         }
+        // Finishing it rebuilds, or rolls a commit back, and is ledgered as the one who ran it: an
+        // administrator's (`reconcile`, `repair`), not done in the name of a person changing only their own
+        // settings without a password (KNOWN-GAPS 6zf).
+        if !self.reconciles {
+            bail!(
+                "refused: an earlier change to the machine ({}) was cut short, and finishing it is an administrator's \
+                 (`request system repair`); nothing was changed",
+                p.op
+            );
+        }
         // Fails open if systemctl is unavailable: broker rebuilds are covered by the lock anyway.
         if switch_running() {
             bail!("a system switch ({SWITCH_UNIT}) is still running; wait for it to finish, then retry");
@@ -3094,7 +3223,10 @@ impl Broker {
             Ok(c)
         })?;
         if !out.status.success() {
-            bail!("rebuild command failed ({}): {cmd}", out.status);
+            match why_rebuild_failed(&String::from_utf8_lossy(&out.stderr)) {
+                Some(why) => bail!("rebuild failed ({}): {why}", out.status),
+                None => bail!("rebuild command failed ({}): {cmd}", out.status),
+            }
         }
         Ok(())
     }
@@ -4042,6 +4174,26 @@ impl Broker {
 mod tests {
     use super::*;
 
+    /// A rebuild that failed says why, in words a person can read (KNOWN-GAPS 6zzzk): what rogertorq printed on
+    /// 2026-12-22 and 2026-12-23, when it said only the command, cut short.
+    #[test]
+    fn a_failed_rebuild_says_why() {
+        let switch = "activating the configuration...\nsetting up /etc...\nreloading user units for cwdavis...\nwarning: the following units failed: github-runner-netstacks-enterprise.service\n\n× github-runner-netstacks-enterprise.service - GitHub Actions runner\n";
+        assert_eq!(why_rebuild_failed(switch).as_deref(), Some("these services failed to start in the new system: github-runner-netstacks-enterprise.service"));
+        let build = "building '/nix/store/zkl0cvrcah3vkvyymg67s8zf5pscxvg7-claude-code-2.1.316.drv'...\nerror: Cannot build '/nix/store/zkl0cvrcah3vkvyymg67s8zf5pscxvg7-claude-code-2.1.316.drv'.\n       Reason: builder failed with exit code 1.\n       Output paths:\n         /nix/store/p7dqdxyid6r7q0vhh42bz2sgvabcfc6d-claude-code-2.1.316\n       Last 3 log lines:\n       > Running phase: installPhase\n       > zstd: /nix/store/6qkhv94ycfvw4lqm98znkng5anhxw26g-claude: unsupported format\n       >\n       For full logs, run:\n         nix log /nix/store/zkl0cvrcah3vkvyymg67s8zf5pscxvg7-claude-code-2.1.316.drv\nerror: Cannot build '/nix/store/0ngam2mcfz3439ddkiagc0lgq6x5h9nm-nixos-system-rogertorq.drv'.\n       Reason: 1 dependency failed.\n";
+        assert_eq!(
+            why_rebuild_failed(build).as_deref(),
+            Some("error: Cannot build 'claude-code-2.1.316.drv'. Reason: builder failed with exit code 1. Its last line: zstd: claude: unsupported format")
+        );
+        // Older Nix's words, and an evaluation's error: the first error, as it is.
+        let older = "error: builder for '/nix/store/zkl0cvrcah3vkvyymg67s8zf5pscxvg7-x.drv' failed with exit code 2;\n       last 1 log lines:\n       > make: *** No rule\n       For full logs, run 'nix log /nix/store/zkl0cvrcah3vkvyymg67s8zf5pscxvg7-x.drv'.\n";
+        assert_eq!(why_rebuild_failed(older).as_deref(), Some("error: builder for 'x.drv' failed with exit code 2; Its last line: make: *** No rule"));
+        assert_eq!(why_rebuild_failed("error: attribute 'foo' missing\n").as_deref(), Some("error: attribute 'foo' missing"));
+        // Nothing to go on: the caller says the command.
+        assert_eq!(why_rebuild_failed("Killed\n"), None);
+        assert_eq!(why_rebuild_failed(""), None);
+    }
+
     /// A template is filled in one pass: a value is quoted and never read again for a placeholder, whatever it holds;
     /// each placeholder is filled wherever it is, and a brace that is no placeholder (the shell's `${…}`) is kept.
     #[test]
@@ -4121,6 +4273,25 @@ mod tests {
         // One that looks like an SSH signature is fetched the same way and goes on to git's check, which refuses it.
         let err = format!("{:#}", b.release_signed(src.to_str().unwrap(), &ssh).unwrap_err());
         assert!(err.contains("not signed by the TorqOS release key") && !err.contains("no SSH signature"), "{err}");
+    }
+
+    /// `status` checks outside the lock and keeps what it found only if this has not moved: each
+    /// thing an operation leaves behind moves it (KNOWN-GAPS 6zf).
+    #[test]
+    fn an_operation_moves_the_moment_status_compares() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let b = Broker::new(tmp.path().join("repo"), &state, "true");
+        let start = b.moment();
+        assert_eq!(b.moment(), start, "nothing happened");
+        fs::write(b.pending_path(), "{}").unwrap();
+        let pending = b.moment();
+        assert_ne!(pending, start, "an operation's pending.json");
+        fs::remove_file(b.pending_path()).unwrap();
+        assert_eq!(b.moment(), start);
+        fs::write(b.ledger.path(), "{}\n").unwrap();
+        assert_ne!(b.moment(), start, "an entry in the ledger");
     }
 
     fn status(pending: Option<PendingConfirm>, overdue: bool, next_boot: &str) -> Status {

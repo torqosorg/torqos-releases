@@ -125,6 +125,22 @@ fn failed_rebuild_restores_previous_system() {
     assert_eq!(last.body.data["restored"], true);
 }
 
+/// What stopped it is said, to the person and in the history, not the command (KNOWN-GAPS 6zzzk: rogertorq,
+/// 2026-12-23, where a service of the new system would not start and only the command was said, cut short).
+#[test]
+fn a_failed_rebuild_says_which_service() {
+    let rebuild = "if grep -q true {repo}/desktop.nix; then echo 'warning: the following units failed: runner.service' >&2; exit 4; fi";
+    let (dir, b) = setup(rebuild);
+    let d = write_diff(dir.path(), "nl.diff", NIGHT_LIGHT);
+    let p = b.propose(&d, "a service will not start", Actor::User, false).unwrap();
+    let err = format!("{:#}", b.apply(p.body.seq, "casey", false).unwrap_err());
+    let said = "these services failed to start in the new system: runner.service";
+    assert!(err.contains(said) && !err.contains("grep"), "{err}");
+    let last = b.ledger.read_all().unwrap().pop().unwrap();
+    assert_eq!(last.body.kind, "apply_failed");
+    assert!(last.body.data["error"].as_str().unwrap().contains(said), "{}", last.body.data["error"]);
+}
+
 #[test]
 fn failed_revert_is_ledgered_and_restored() {
     let dir = tempfile::tempdir().unwrap();
@@ -379,6 +395,32 @@ fn crash_mid_apply_is_reconciled_by_next_operation() {
     );
     assert!(fs::read_to_string(b.repo.root().join("desktop.nix")).unwrap().contains("true"));
     assert_eq!(trailers(&b), [a.body.seq.to_string(), "init".to_string()], "one commit per trailer");
+    b.ledger.verify().unwrap();
+}
+
+/// A change of a person's own, approved without a password (the socket's `--own-settings`), does not
+/// finish an operation cut short: that rebuilds and is ledgered as whoever ran it, an administrator's
+/// (KNOWN-GAPS 6zf). Refused, nothing changed; an administrator's next operation finishes it as before.
+#[test]
+fn an_own_settings_apply_leaves_an_interruption_to_an_administrator() {
+    let (dir, b) = setup("true");
+    let d = write_diff(dir.path(), "nl.diff", NIGHT_LIGHT);
+    let p = b.propose(&d, "Night light", Actor::User, false).unwrap();
+    assert_killed(&run_cli(dir.path(), CRASH, &["apply", &p.body.seq.to_string(), "--approved-by", "casey"]));
+    let orphan = b.repo.head().unwrap();
+    let entries = b.ledger.read_all().unwrap().len();
+
+    let out = run_cli(dir.path(), "true", &["apply", &p.body.seq.to_string(), "--approved-by", "sam", "--own-settings"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("cut short") && err.contains("administrator"), "{out:?}");
+    let out = run_cli(dir.path(), "true", &["revert", "1", "--approved-by", "sam", "--own-settings"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("cut short"), "{out:?}");
+    assert_eq!(b.repo.head().unwrap(), orphan, "nothing was reset");
+    assert_eq!(b.ledger.read_all().unwrap().len(), entries, "nothing was ledgered in sam's name");
+
+    b.apply(p.body.seq, "casey", false).unwrap();
+    let kinds: Vec<_> = b.ledger.read_all().unwrap().iter().map(|e| e.body.kind.clone()).collect();
+    assert_eq!(kinds, ["init", "proposal", "interrupted", "applied"]);
     b.ledger.verify().unwrap();
 }
 
@@ -3668,6 +3710,50 @@ fn a_lock_change_that_leaves_every_locked_as_it_was_is_judged_too() {
     assert!(e.contains("the lock's torq input does not lead to a node of the lock"), "{e}");
 }
 
+/// A changed input that is a folder of this machine's outside the store, or an address of its files, is refused
+/// before root fetches it into the store, which everyone reads (the audit of 2026-12-18, L4); with dev mode on in
+/// the commit's own tree (`torq dev enable true`), where a `path:` source is the point, it is fetched and judged as
+/// before. Nothing is recorded but the refusal.
+#[test]
+fn a_folder_or_file_of_this_machines_in_a_lock_is_refused_outside_dev_mode() {
+    let try_lock = |locked: &str, dev: bool| -> String {
+        let (dir, repo) = config_dir();
+        if dev {
+            fs::create_dir_all(repo.join("nixos")).unwrap();
+            fs::write(repo.join("nixos/torq.json"), "{\"dev\": {\"enable\": true}}\n").unwrap();
+        }
+        let file = dir.path().join("releases.json");
+        fs::write(&file, r#"{"url": "git+file:///nonexistent-torq-test/releases-now?ref=stable", "former": ["file:///nonexistent-torq-test/releases"]}"#).unwrap();
+        let b = Broker::new(&repo, dir.path().join("state"), "true").with_releases_file(&file);
+        b.init().unwrap();
+        let lock = format!(r#"{{"nodes": {{"root": {{"inputs": {{"x": "x"}}}}, "x": {{"locked": {locked}}}}}, "root": "root", "version": 7}}"#);
+        let d = write_diff(dir.path(), "lock.diff", &format!("--- /dev/null\n+++ b/flake.lock\n@@ -0,0 +1 @@\n+{lock}\n"));
+        let p = b.propose_on(Some(&b.repo.head().unwrap()), &d, "lock", Actor::User, false).unwrap();
+        let before = kinds(&b);
+        let e = format!("{:#}", b.apply(p.body.seq, "casey", false).unwrap_err());
+        assert_eq!(kinds(&b).len(), before.len() + 1, "only the refusal recorded: {:?}", kinds(&b));
+        e
+    };
+    for (locked, why) in [
+        (r#"{"type": "path", "path": "/nonexistent-torq-test/root", "narHash": "sha256-x"}"#, "refused: x: flake.lock names a folder of this machine's outside the Nix store"),
+        (r#"{"type": "file", "url": "file:///nonexistent-torq-test/shadow", "narHash": "sha256-x"}"#, "refused: x: flake.lock names an address of this machine's files"),
+        (r#"{"type": "git", "url": "git+file:///nonexistent-torq-test/repo", "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "narHash": "sha256-x"}"#, "refused: x: flake.lock names an address of this machine's files"),
+    ] {
+        let e = try_lock(locked, false);
+        assert!(e.contains(why) && e.contains("torq dev enable true"), "{locked}: {e}");
+        let e = try_lock(locked, true);
+        assert!(!e.contains("refused: x: flake.lock names"), "dev mode: {locked}: {e}");
+    }
+    // The releases as git at an address the machine's own setting names (now or former), here folders as in
+    // tests/release-path.nix: not refused by this check (they go on to be fetched and checked against the release
+    // key, which fails here, with no releases there).
+    for url in ["file:///nonexistent-torq-test/releases", "git+file:///nonexistent-torq-test/releases-now"] {
+        let locked = format!(r#"{{"type": "git", "url": "{url}", "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "narHash": "sha256-x"}}"#);
+        let e = try_lock(&locked, false);
+        assert!(!e.contains("refused: x: flake.lock names"), "{locked}: {e}");
+    }
+}
+
 /// A desktop saved by an older TorqOS, with another program's settings in it, cleaned by the next save: an undo
 /// of that save would put them back, so it is refused (an undo of a person's own change needs no approval, so it
 /// would otherwise be the way around the rule), and nothing is recorded.
@@ -4246,4 +4332,30 @@ fn an_earlier_ledgered_system_running_is_a_note_not_drift() {
     let s = b.status().unwrap();
     assert_eq!(s.earlier, None);
     assert!(s.problems().iter().any(|p| p.contains("switched outside the broker")), "{:?}", s.problems());
+}
+
+/// A person who is no administrator leaves at most PERSON_WAITING_MAX proposals waiting (KNOWN-GAPS 6zf): the socket
+/// says whose they are (the ledger's caller), and one declined, or applied, makes room. Another's do not count.
+#[test]
+fn a_persons_waiting_proposals_are_limited() {
+    let (dir, mut b) = setup("true");
+    let d = write_diff(dir.path(), "nl.diff", NIGHT_LIGHT);
+    b.ledger.set_via(Some("socket".into()), Some("sam".into()));
+    let mut seqs = vec![];
+    for _ in 0..torq_broker::PERSON_WAITING_MAX {
+        b.person_may_propose().unwrap();
+        seqs.push(b.propose(&d, "waits", Actor::User, false).unwrap().body.seq);
+    }
+    let err = format!("{:#}", b.person_may_propose().unwrap_err());
+    assert!(err.contains("20 of your proposals") && err.contains("decline"), "{err}");
+    // Another person's count is their own.
+    b.ledger.set_via(Some("socket".into()), Some("alex".into()));
+    b.person_may_propose().unwrap();
+    // One declined: room for one more.
+    b.ledger.set_via(Some("socket".into()), Some("sam".into()));
+    torq_broker::at::Scheduler::new(&b, "true", "true").decline(seqs[0], "sam").unwrap();
+    b.person_may_propose().unwrap();
+    // Root's own (no caller): not counted.
+    b.ledger.set_via(None, None);
+    b.person_may_propose().unwrap();
 }

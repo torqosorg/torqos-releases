@@ -137,7 +137,8 @@ first release after releases were parked (2026-11-12 to 2026-12-18): everything 
 torqcli shows what it found; ROADMAP "After 0.5.0", KNOWN-GAPS 6zzzg); `v0.5.3` (2026-12-22): an earlier ledgered system
 running is said, not drift (ADR-070), and the audit of 2026-12-18's fixes; `v0.5.4` (2026-12-22): `torq adminsNeedPassword false`, an
 administrator's change without a password, where the machine says so; asked by default (ADR-071); `v0.5.5` (2026-12-22): a
-machine in dev mode can update again, Claude Code from nixpkgs (KNOWN-GAPS 6zzzk). Nothing is released until its tag's
+machine in dev mode can update again, Claude Code from nixpkgs (KNOWN-GAPS 6zzzk); `v0.5.6` (2026-12-23): several snapshots
+deleted at once, with one password (KNOWN-GAPS 6zzzl). Nothing is released until its tag's
 workflow has published it.
 
 Released in 0.5.0 (on `main` before it, unreleased until then): the agents work (ADR-051 as amended by ADR-055: one agent account per person,
@@ -218,7 +219,7 @@ removed since phase 2; the agent as it is now (ADR-055) is unreleased.
 
 ## Current status (read this first), 2026-11-14
 
-- **What is released:** `v0.1.0` to `v0.3.2`, `v0.4.0-rc1` as a pre-release (2026-11-11), `v0.5.0` and `v0.5.1` (2026-12-19), `v0.5.2` (2026-12-20), `v0.5.3`, `v0.5.4` and `v0.5.5` (2026-12-22), x86_64
+- **What is released:** `v0.1.0` to `v0.3.2`, `v0.4.0-rc1` as a pre-release (2026-11-11), `v0.5.0` and `v0.5.1` (2026-12-19), `v0.5.2` (2026-12-20), `v0.5.3`, `v0.5.4` and `v0.5.5` (2026-12-22), `v0.5.6` (2026-12-23), x86_64
   only (images: qcow2, VMDK; the ISO installer since v0.2.0). No aarch64 downloads exist for 0.3.x,
   and nothing builds or tests aarch64. Releases: see the milestone above.
 - **What `main` holds beyond rc1:** the agents work, secrets steps 4 and 5 and several polish rounds
@@ -246,7 +247,9 @@ removed since phase 2; the agent as it is now (ADR-055) is unreleased.
   torqcli evaluates nothing: the broker has each proposal checked first by `torq --check-tree`, as the locked
   account `torq-check` in a unit of its own (ADR-056, KNOWN-GAPS 6zzv; found on the laptop on 2026-11-16,
   where no agent could propose; `tests/agent-check.nix` evaluates a real configuration in a VM; not yet seen
-  on the laptop). A person who is no administrator is refused at the daemon too, so cannot commit: open.
+  on the laptop). A person who is no administrator is refused at the daemon too, yet commits their own settings, since the
+  broker evaluates a commit (ADR-069; `tests/agent-check.nix` (e)); their `commit check` and `commit at`, which
+  evaluate as them, are refused (read from the code, not tested): open.
   Each use of a secret by an agent asks its
   person, unless the secret's rule says `without-asking` or a grant of that one secret covers it (ADR-052,
   amended 2026-11-16: two words, one kind of grant; a person reads no word about taint or sessions for it).

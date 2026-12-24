@@ -865,14 +865,24 @@ Its §5 lists claims without a test.
    `torq.security.passwordLockout`, the same count in the same root-only directory). Open:
    - **The agent as a DynamicUser** (ai.nix's plan) would not be in /etc/passwd, which the broker
      reads to name its caller: the agent's account (M3's next item) is a static system user.
-   - **Proposals are not limited.** A person (or the agent) can propose as often, and as large
-     (8 MiB a request), as they like, and every proposal stays in the hash-chained ledger for good:
-     a ledger, and disk, that only grow. Wants a limit of open proposals per account and a rate.
-   - **`status` holds the broker lock** while it checks the whole ledger: anyone looping it can
-     make others' changes wait and fail as busy (3 s). Check before taking the lock.
-   - **An own-folder `apply` first runs `reconcile`**, which can finish an interrupted setup or
+   - **Proposals were not limited** (a person, or the agent, could propose as often and as large, 8 MiB a request,
+     as they liked, each kept in the ledger for good). Limited since: an agent leaves at most 20 waiting and has at
+     most 30 refusals an hour on the record (`AGENT_WAITING_MAX`, `AGENT_REFUSALS_AN_HOUR`, ADR-051 3); a person who is
+     no administrator at most 20 waiting (`PERSON_WAITING_MAX`, 2026-12-23: the socket adds `--waiting-limited`, and
+     `a_persons_waiting_proposals_are_limited`). An administrator's are not limited: their own machine. Not limited
+     still: how often anyone proposes and has it applied at once (a person's own commits), each a commit too.
+   - **`status` held the broker lock** while it checked the whole ledger: anyone looping it could
+     make others' changes wait and fail as busy (3 s). Fixed 2026-12-23: it checks first, outside the
+     lock, then takes it only to see that nothing moved meanwhile (the ledger's length, an operation's
+     `pending.json`, HEAD, the running and next-boot systems); if something did, it checks again, under it.
+   - **An own-folder `apply` first ran `reconcile`**, which can finish an interrupted setup or
      roll back an interrupted commit confirmed — ledgered as approved by that person, though
-     `reconcile` itself is an administrator's. It only restores the ledgered state.
+     `reconcile` itself is an administrator's. Fixed 2026-12-23: an `apply` or `revert` the socket lets
+     through without a password, as a person's own, carries `--own-settings`, and an operation cut short is
+     then refused ("finishing it is an administrator's", `request system repair`), nothing changed
+     (`an_own_settings_apply_leaves_an_interruption_to_an_administrator`). A setup cut short after its switch
+     is still finished, ledgered as no one's. Not covered: a `commit at` of a person's own runs later as the
+     broker, and reconciles then, in their name.
    - **`via` is what the broker was told.** A wheel member may `sudo TORQ_VIA=socket …`, and `su -`
      sets no SUDO_UID: `via` and `caller` are evidence only for entries a non-root caller made over
      the socket; root can write anything.
@@ -1996,7 +2006,10 @@ Its §5 lists claims without a test.
      their change, and the daemon admits only root, the administrators and `torq-check`: "cannot open
      connection to remote store". The VM test records it (`nix store info` as a non-administrator fails). Not
      changed here: it needs its own decision (their commit checked by the broker's checker too, or the people
-     the configuration declares admitted to the daemon).
+     the configuration declares admitted to the daemon). **Resolved by ADR-069 (v0.5.2):** a commit is evaluated
+     once, by the broker, as root, so such a person commits their own settings; `tests/agent-check.nix` (e), where
+     bob, refused at the daemon, commits his own packages (2026-12-23, PR #39). Still theirs to run as themselves,
+     and so refused (read from the code, not tested): `commit check` and `commit at`, which evaluate in their own torqcli.
    - **`torq-check` may talk to the Nix daemon.** Allowed, not trusted; what that gives, what bounds it and
      what does not is ADR-056 5 and item 6zzw.
    - **A `path:` source under a home** (a development machine) is hidden from the checker (`ProtectHome`): the
@@ -2525,8 +2538,44 @@ Its §5 lists claims without a test.
      that looks names up). Left open by the fix: with `torq agent journal true` the agent still reads the VM's
      unit's journal, the guest's serial console in it (6zzzd); the VMs' disks have no limit, old state is left in
      the agent's home, and one account serves all of a person's projects (6zzzd).
-   - **L1, low, open:** the projects' fence on the way back covers what was in the folder when the VM started; a
-     `.git`, `.envrc`, `.mcp.json` or `.claude/settings.json` that did not exist can be made by the VM.
+   - **L1, low, fixed 2026-12-20, released in 0.5.7 (ADR-062, amended):** the projects' fence on the way back
+     covered what was in the folder when the VM started; a `.git`, `.envrc`, `.mcp.json` or `.claude/settings.json`
+     that did not exist could be made by the VM. Found fixing it, and fixed with it: the VM's account may write every
+     folder of the person's in the project (`torq ai`'s ACL), so it could move `.git` or `.claude` away with the
+     read-only entries in it and put its own in their place, or move a folder of the person's into a missing `.git`.
+     `torq-project-prepare` now makes each missing entry, the person's own and saying nothing (a missing `.git` empty
+     and read-only whole), binds the folders they are in over themselves so they cannot be moved, and takes away at the
+     stop what it made and nobody changed. Also found, by the VM test: the folder's bind was a peer of the home's
+     mount (systemd makes / shared), so each read-only bind of the fence was mounted in the person's own folder too
+     while the VM ran (their `.git/config` read-only to them); making the folder's bind private was not enough, as
+     the binds of `.git` and `.claude` in it took the home's propagation from their source again: every bind of the
+     folder's is now private, which the test checks (no peer group, nothing mounted at the person's folder). **Shown** by `checks.agent-projects` (the VM's programs as its stand-in runs
+     them): the made entries refused, `.git` and `.claude` not moved, a `.git` made empty for a folder with none
+     not written, all of it gone after the stop but what the person changed; a repository the VM makes below the
+     top refused by the person's git ("dubious ownership"), its hook not run; and by the unit tests of
+     `torq-project-prepare` (what is made, what is taken away, no link followed). Each guard taken out once: without
+     the folders bound over themselves the VM moved `.git` and `.claude` away, and with the old
+     `torq-project-prepare` the missing entries were not there to fence, and without the last `--make-rprivate` the
+     test failed on the fence's peer group. **Open, found by reading and not
+     tried:** git reads more of `.git` than its settings and hooks: a `commondir` file there names another folder whose
+     `config` and `hooks` git then uses, and `.git/modules/<name>/` holds a submodule's own; both are writable to the
+     VM in a repository it shares. Fencing them by name cannot be done as for the rest (a `commondir` that is there
+     changes what git does), so the fix is a decision: `.git` read-only to the VM, and commits made elsewhere, or a
+     check of `.git` at the stop. A repository below the top that the person made (`sub/.git`) is not fenced either.
+   - **Found by the review of L1's fix, 2026-12-20, high (in 0.5.0 to 0.5.6), fixed in 0.5.7:** root
+     bound the project's folder and its fence with mount(8), given `/proc/self/fd/<n>`, which it turns back into a
+     path and looks up again, the place too, links followed: what was checked was not what was bound. A person, or
+     anyone who may write their folder, could swap an entry and a link while a project started and have their file
+     bound over a file of the system's: a way to root for a person who is no administrator. Now bound by the
+     kernel's own calls on the descriptors (`open_tree`, `move_mount`; ADR-062 amended, 5). **Shown, 2026-12-20 on
+     the check host:** `checks.agent-projects` has alice swap her `.envrc` and a link to a file of root's while the
+     project is started 40 times, and checks root's file is never covered. With the fix it passed (all 40 starts
+     ran); with the old `torq-project-prepare` and the same test it failed there, root's file found covered (most
+     of its starts were cut by systemd's start limit, and the swap still got through). The mechanism was also
+     shown by hand (util-linux 2.42, `LIBMOUNT_DEBUG`: `/proc/self/fd/3` looked up again as a path, a link at the
+     place followed). Unit tests pass. Fixed with
+     it, from the same review: a folder made for a missing entry is checked to be still root's before it is given to
+     the person; what is made is written down as it is made; the stop opens what it takes away without blocking.
    - **L2, low, fixed 2026-12-20 on `work/sign-in` (ADR-057, amended):** `platform.claude.com` is allowed unlisted only
      to the projects' VMs where Claude Code is a harness, no longer to every agent; an agent reaches it where the
      owner lists it. A Claude Code run with `torq agent run` that renews its sign-in there now needs the host listed.
@@ -2541,8 +2590,20 @@ Its §5 lists claims without a test.
      could not be fetched. It now stops the release when the releases repository cannot be asked, when `stable` is
      there and cannot be fetched, or when its version cannot be read. Nothing tests the workflow: the change is
      read and linted, and is first run by the next release.
-   - **L4, low, open:** the broker fetches a changed lock's inputs again as root, whatever their kind (an
-     administrator's approved change is needed first).
+   - **L4, low, fixed 2026-12-20 on `work/local-inputs`:** the broker fetched a changed lock's inputs again as root,
+     whatever their kind (an administrator's approved change was needed first), so a lock naming `path:/root/…` or a
+     `file:` address had root copy what it can read into the store, which everyone reads, before the hash was found
+     not to match. Outside dev mode (`dev.enable` in the commit's own `nixos/torq.json`) a changed input that is a
+     folder outside the Nix store (every link followed), an address of this machine's files (`file:`, `git+file:`, no
+     scheme) or a kind Nix does not lock is now refused before anything is fetched (`broker/src/inputs.rs`,
+     `refused`); in dev mode, where a `path:` source is the point, only the kind is checked. Tests: the unit test
+     `a_folder_or_file_of_this_machines_is_refused_outside_dev_mode` and `trust_loop`'s
+     `a_folder_or_file_of_this_machines_in_a_lock_is_refused_outside_dev_mode` (a real commit, both ways); the guard
+     was turned off once and the second failed. Dev mode set some other way than `torq dev enable true` (an attached
+     `.nix` file) is not seen, so such a machine is refused too: the safe side. The releases as git at an address the
+     running machine's own setting names (`/etc/torq/releases.json`, `url` or `former`, fenced from the tree) pass
+     this check and are checked against the release key as before; on a machine those are HTTPS only, in
+     `tests/release-path.nix` folders, which the first version refused.
    - **L5, low, fixed 2026-12-20 on `work/fence-aliases`:** NixOS's old names for units went round the units' fence
      (an administrator's approval was needed). The fence (`modules/settings-fence.nix`) now refuses every rename in
      this nixpkgs whose new name is a place it fences: `jobs`, `boot.systemd.services`, `boot.systemd.sockets` and
@@ -2671,9 +2732,13 @@ Its §5 lists claims without a test.
    unsupported format"), the broker undid the commit, and the machine stayed where it was. Nothing built a dev-mode
    system or the projects' Claude Code, so no check saw it. Now both use nixpkgs' own Claude Code, the pin is gone,
    and the check `claude-code` builds it. Also seen there: the broker's refusal printed the rebuild command, cut
-   short, and not the build's own error, and the error is not kept anywhere a person can read it: open.
+   short, and not the build's own error, and the error is not kept anywhere a person can read it: fixed after
+   0.5.6 (PR #38): a failed rebuild says why, to the person and in the history's `apply_failed` entry: the services
+   that would not start in the new system, or Nix's first error with its reason and the failed build's last line,
+   store paths by their names (`why_rebuild_failed`, broker/src/lib.rs; `a_failed_rebuild_says_which_service`).
+   Seen again on 2026-12-23: the netstacks runner on rogertorq, whose token had expired, failed every switch.
 
-6zzzl. **Snapshots were deleted one at a time (the owner, 2026-12-22; built the same day, PR #34).** `request system snapshot delete <n>` takes
+6zzzl. **Snapshots were deleted one at a time (the owner, 2026-12-22; built the same day, PR #34; released in v0.5.6, 2026-12-23).** `request system snapshot delete <n>` takes
    one change number. Freeing the room several hold (rogertorq, 2026-12-22: five of the day's held 43 GB of deleted
    coverage files) means one command, and one password, for each; `set torq snapshots keep` only ever drops the
    oldest. Now `request system snapshot delete 13,15` or `13-22` (a span: the snapshots there are in it) deletes them
